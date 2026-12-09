@@ -1,0 +1,3 @@
+[submodule "ThirdParty/mjlab"]
+	path = ThirdParty/mjlab
+	url = https://github.com/EwenKiku/mjlab.git

@@ -1,0 +1,13 @@
+Metadata-Version: 2.4
+Name: supermimic
+Version: 0.1.0
+Summary: Streamlined SuperMimic/PartyMimic humanoid whole-body motion tracking (joint interface, ref skip, value-gradient consistency) on bundled ThirdParty/mjlab.
+Requires-Python: <3.15,>=3.11
+Requires-Dist: torch>=2.14.0
+Requires-Dist: mujoco~=3.16.0
+Requires-Dist: mujoco-warp~=3.16.0
+Requires-Dist: warp-lang>=1.15.0
+Requires-Dist: numpy
+Requires-Dist: pyyaml
+Requires-Dist: onnx
+Requires-Dist: onnxscript>=0.5.4

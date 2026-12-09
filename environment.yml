@@ -1,0 +1,19 @@
+name: supermimic_mjlab
+channels:
+  - conda-forge
+  - defaults
+dependencies:
+  - python=3.11
+  - pip
+  - pip:
+      - --extra-index-url https://download.pytorch.org/whl/cu130
+      - --extra-index-url https://pypi.nvidia.com
+      - torch>=2.14.0
+      - warp-lang>=1.15.0
+      - mujoco~=3.16.0
+      - mujoco-warp~=3.16.0
+      - pyyaml
+      - onnx
+      - onnxscript>=0.5.4
+      - -e ./ThirdParty/mjlab
+      - -e .
