@@ -10,7 +10,13 @@ _FLIP_TYPES = ("roll", "yaw")
 
 
 class Mirror:
-    def __init__(self, robot: RobotSpec, xi_slices: dict[str, slice], device: str):
+    def __init__(
+        self,
+        robot: RobotSpec,
+        xi_slices: dict[str, slice],
+        device: str,
+        support_names: list[str] | None = None,
+    ):
         names = list(robot.joint_names)
         perm, sign = [], []
         for n in names:
@@ -23,6 +29,19 @@ class Mirror:
         self.xi_slices = xi_slices
         unknown = set(xi_slices) - {"friction", "joint_offset", "com", "payload"}
         assert not unknown, f"mirror of sim-context entries {unknown} not defined"
+        self.support_perm: torch.Tensor | None = None
+        if support_names is not None:
+            sperm = []
+            for n in support_names:
+                partner = n.replace("left_", "@").replace("right_", "left_").replace("@", "right_")
+                sperm.append(support_names.index(partner))
+            self.support_perm = torch.tensor(sperm, device=device)
+        # Reflection M = diag(1, -1, 1): polar force -> (+, -, +), axial moment -> (-, +, -)
+        self.wrench_sign = torch.tensor([1.0, -1.0, 1.0, -1.0, 1.0, -1.0], device=device)
+
+    def wrenches(self, W: torch.Tensor) -> torch.Tensor:
+        assert self.support_perm is not None
+        return W[..., self.support_perm, :] * self.wrench_sign
 
     def joints(self, x: torch.Tensor) -> torch.Tensor:
         return x[..., self.perm] * self.sign

@@ -7,8 +7,8 @@ import torch
 from .mdp import state_dim
 
 
-def fields(num_j: int, xi_dim: int) -> dict[str, tuple]:
-    return {
+def fields(num_j: int, xi_dim: int, num_support: int = 0) -> dict[str, tuple]:
+    f: dict[str, tuple] = {
         "s": (state_dim(num_j), torch.float32),
         "s1": (state_dim(num_j), torch.float32),
         "a": (num_j, torch.float32),
@@ -20,12 +20,15 @@ def fields(num_j: int, xi_dim: int) -> dict[str, tuple]:
         "done": ((), torch.bool),
         "cut": ((), torch.bool),
     }
+    if num_support > 0:
+        f["w"] = ((4, num_support, 6), torch.float16)
+    return f
 
 
 class ReplayBuffer:
-    def __init__(self, T: int, N: int, device: str, num_j: int, xi_dim: int):
+    def __init__(self, T: int, N: int, device: str, num_j: int, xi_dim: int, num_support: int = 0):
         self.T, self.N, self.device = T, N, device
-        self.fields = fields(num_j, xi_dim)
+        self.fields = fields(num_j, xi_dim, num_support=num_support)
         self.data = {}
         for k, (shape, dt) in self.fields.items():
             shp = (T, N) + ((shape,) if isinstance(shape, int) else shape)
@@ -59,7 +62,10 @@ class ReplayBuffer:
         ages = t0.unsqueeze(-1) + torch.arange(k, device=self.device)
         rows = self._row(ages)
         e = env.unsqueeze(-1).expand_as(rows)
-        out = {key: self.data[key][rows, e] for key in ("s", "s1", "a", "a_prev", "xi", "cut")}
+        keys = ("s", "s1", "a", "a_prev", "xi", "cut")
+        out = {key: self.data[key][rows, e] for key in keys}
+        if "w" in self.fields:
+            out["w"] = self.data["w"][rows, e].float()
         d = out["cut"].float()
         out["mask"] = torch.cumprod(torch.cat((torch.ones(B, 1, device=self.device), 1 - d[:, :-1]), -1), -1)
         return out

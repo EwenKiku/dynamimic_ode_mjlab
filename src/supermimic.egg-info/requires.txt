@@ -1,8 +1,0 @@
-torch>=2.14.0
-mujoco~=3.16.0
-mujoco-warp~=3.16.0
-warp-lang>=1.15.0
-numpy
-pyyaml
-onnx
-onnxscript>=0.5.4

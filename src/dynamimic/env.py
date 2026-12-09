@@ -7,6 +7,7 @@ import torch
 import warp as wp
 from mjlab.entity.data import EntityData
 from mjlab.scene import Scene, SceneCfg
+from mjlab.sensor import ContactMatch, ContactSensorCfg
 from mjlab.sim import MujocoCfg, Simulation, SimulationCfg
 from mjlab.terrains import TerrainEntityCfg
 from mjlab.utils.lab_api.math import quat_apply_inverse
@@ -53,12 +54,29 @@ DECIMATION = 4  # 4 x 5 ms physics substeps per 50 Hz control step
 PHYSICS_DT = CONTROL_DT / DECIMATION
 
 
-def make_scene_cfg(robot: RobotSpec, num_envs: int) -> SceneCfg:
+def make_scene_cfg(robot: RobotSpec, num_envs: int, support_bodies: tuple[str, ...] | list[str] | None = None) -> SceneCfg:
+    sensors = ()
+    if support_bodies:
+        sensors = (
+            ContactSensorCfg(
+                name="support_contact",
+                primary=ContactMatch(
+                    mode="body",
+                    pattern=tuple(f"^{b}$" for b in support_bodies),
+                    entity="robot",
+                ),
+                secondary=ContactMatch(mode="body", pattern="terrain"),
+                fields=("force", "torque", "pos"),
+                reduce="netforce",
+                num_slots=1,
+            ),
+        )
     return SceneCfg(
         num_envs=num_envs,
         env_spacing=0.0,
         terrain=TerrainEntityCfg(terrain_type="plane"),
         entities={"robot": robot.robot_cfg()},
+        sensors=sensors,
     )
 
 
@@ -102,13 +120,38 @@ class TrackingSim:
         fail_reset: float = 0.3,
         div_k: int = 24,
         div_tau: float = 0.0,
+        support_bodies: tuple[str, ...] | list[str] | None = None,
+        wrench_moment_scale: float = 0.1,
     ):
         self.device = device
-        self.scene = Scene(make_scene_cfg(robot, num_envs), device=device)
+        self.support_bodies = list(support_bodies) if support_bodies else None
+        self.scene = Scene(make_scene_cfg(robot, num_envs, self.support_bodies), device=device)
         self.sim = Simulation(num_envs=num_envs, cfg=sim_cfg, model=self.scene.compile(), device=device)
         self.scene.initialize(mj_model=self.sim.mj_model, model=self.sim.model, data=self.sim.data)
         self.robot = self.scene["robot"]
         assert list(self.robot.joint_names) == list(robot.joint_names), self.robot.joint_names
+
+        # Optional per-link contact wrench sensor for DynaMimic world-model supervision
+        self.contact_sensor = self.scene["support_contact"] if self.support_bodies else None
+        self._support_sensor_perm: torch.Tensor | None = None
+        self._support_mj_body_ids: torch.Tensor | None = None
+        self._wrench_sign: float = -1.0  # MuJoCo netforce points primary->secondary; negate for force ON link
+        self._wrench_f_scale: float = 1.0
+        self._wrench_n_scale: float = 1.0
+        if self.contact_sensor is not None and self.support_bodies is not None:
+            pnames = [n.split("/")[-1] for n in self.contact_sensor.primary_names]
+            self._support_sensor_perm = torch.tensor(
+                [pnames.index(b) for b in self.support_bodies], dtype=torch.long, device=device
+            )
+            ent_bnames = list(self.robot.body_names)
+            local_ids = [ent_bnames.index(b) for b in self.support_bodies]
+            self._support_mj_body_ids = self.robot.indexing.body_ids[local_ids].to(device)
+            mj_m = self.sim.mj_model
+            tot_m = float(mj_m.body_mass[self.robot.indexing.body_ids.cpu().numpy()].sum())
+            g_mag = float(torch.tensor(mj_m.opt.gravity, dtype=torch.float32).norm().item())
+            weight = tot_m * g_mag
+            self._wrench_f_scale = 1.0 / weight
+            self._wrench_n_scale = 1.0 / (weight * wrench_moment_scale)
 
         self.N, self.J = num_envs, robot.num_joints
         self.spec, self.motion, self.mdp, self.gamma = robot, motion, mdp, gamma
@@ -302,12 +345,22 @@ class TrackingSim:
         else:
             self.robot.set_joint_position_target(target)
 
+        wrenches_sub: list[torch.Tensor] | None = [] if self.contact_sensor is not None else None
         for k in range(DECIMATION):
             if lagged:
                 self.robot.set_joint_position_target(torch.where(k < lag, self.prev_target, target))
             self.scene.write_data_to_sim()
             self.sim.step()
             self.scene.update(PHYSICS_DT)
+            if wrenches_sub is not None:
+                cd = self.contact_sensor.data
+                perm = self._support_sensor_perm
+                f_k = cd.force[:, perm, :] * self._wrench_sign
+                t_k = cd.torque[:, perm, :] * self._wrench_sign
+                c_k = cd.pos[:, perm, :]
+                p_b = self.sim.data.xpos[:, self._support_mj_body_ids, :]
+                n_b = t_k + torch.cross(c_k - p_b, f_k, dim=-1)
+                wrenches_sub.append(torch.cat((f_k * self._wrench_f_scale, n_b * self._wrench_n_scale), -1))
         if lagged:
             self.prev_target.copy_(target)
 
@@ -330,10 +383,15 @@ class TrackingSim:
         self.ep_step = ep_step + 1
         self.a_prev = a.clone()
 
-        return {
+        res = {
             "s": s, "a": a.clone(), "a_prev": a_prev, "f": f, "s1": s1, "r": r,
             "term": term, "done": done, "ep_step": ep_step, "xi": xi, "cut": done,
         }
+        if wrenches_sub is not None:
+            w_all = torch.stack(wrenches_sub, 1)  # (N, 4, |C|, 6) normalized
+            w_all = torch.where(bad.view(-1, 1, 1, 1), torch.zeros_like(w_all), w_all)
+            res["w"] = w_all
+        return res
 
     def step_tail_masked(self, out: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
         """Update per-bin return & failure-predecessor statistics and run masked reset (no host sync)."""

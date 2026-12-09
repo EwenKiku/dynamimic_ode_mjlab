@@ -1,4 +1,4 @@
-name: supermimic_mjlab
+name: dynamimic_mjlab
 channels:
   - conda-forge
   - defaults

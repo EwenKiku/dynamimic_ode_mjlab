@@ -1,7 +1,8 @@
-"""Streamlined SuperMimic/PartyMimic whole-body humanoid motion tracking on ThirdParty/mjlab.
+"""DynaMimic whole-body humanoid motion tracking on ThirdParty/mjlab.
 
-Joint-only reference interface, unconditional reference-action skip connection,
-semi-implicit structured world model, Muon optimization, and value-gradient consistency.
+Physics-informed differentiable world model (contact wrench prediction + analytical
+Lagrangian forward dynamics), ODE action-dynamics policy head, value-gradient consistency,
+and full CUDA-graph acceleration.
 """
 
 from __future__ import annotations
@@ -16,6 +17,6 @@ for _p in (_REPO_ROOT, _MJLAB_SRC):
     if os.path.isdir(_p) and _p not in sys.path:
         sys.path.insert(0, _p)
 
-from .runner import SuperMimicRunner, TrainCfg, build_policy_from_ckpt  # noqa: E402
+from .runner import DynaMimicRunner, TrainCfg, build_policy_from_ckpt  # noqa: E402
 
-__all__ = ["SuperMimicRunner", "TrainCfg", "build_policy_from_ckpt"]
+__all__ = ["DynaMimicRunner", "TrainCfg", "build_policy_from_ckpt"]

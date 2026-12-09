@@ -12,7 +12,7 @@ from mjlab.entity import EntityArticulationInfoCfg, EntityCfg
 from mjlab.utils.actuator import ElectricActuator, reflected_inertia_from_two_stage_planetary
 from mjlab.utils.spec_config import CollisionCfg
 
-from supermimic.robot import MotionArrays, RobotSpec
+from dynamimic.robot import MotionArrays, RobotSpec
 
 G1_DIR = Path(__file__).resolve().parent
 ASSETS_DIR = G1_DIR.parent

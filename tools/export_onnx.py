@@ -1,4 +1,4 @@
-"""Export a trained joint-interface SuperMimic checkpoint to ONNX + deploy YAML (with numerical checks)."""
+"""Export a trained DynaMimic checkpoint to ONNX + deploy YAML (with numerical checks)."""
 
 from __future__ import annotations
 
@@ -20,13 +20,13 @@ import torch  # noqa: E402
 import torch.nn as nn  # noqa: E402
 import yaml  # noqa: E402
 
-import supermimic.networks as networks  # noqa: E402
-from supermimic import build_policy_from_ckpt  # noqa: E402
-from supermimic.kinematics import Kinematics  # noqa: E402
-from supermimic.motion import CONTROL_DT, MotionLib, load_npz  # noqa: E402
-from supermimic.networks import Policy  # noqa: E402
-from supermimic.robot import RobotSpec, get_robot  # noqa: E402
-from supermimic.rotations import mat_to_6d, mat_to_quat, mm3, mv3, quat_to_mat, quat_to_rotvec, yaw_mat  # noqa: E402
+import dynamimic.networks as networks  # noqa: E402
+from dynamimic import build_policy_from_ckpt  # noqa: E402
+from dynamimic.kinematics import Kinematics  # noqa: E402
+from dynamimic.motion import CONTROL_DT, MotionLib, load_npz  # noqa: E402
+from dynamimic.networks import Policy  # noqa: E402
+from dynamimic.robot import RobotSpec, get_robot  # noqa: E402
+from dynamimic.rotations import mat_to_6d, mat_to_quat, mm3, mv3, quat_to_mat, quat_to_rotvec, yaw_mat  # noqa: E402
 
 
 def _qmul(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
@@ -105,10 +105,10 @@ def build_deploy_yaml(model_file: str, future: int, hist: int, spec: RobotSpec) 
             "anchor_body_name": root,
         },
         "observation": {
-            "proprio": {"proprio": {"_target_": "supermimic.proprio_history", "history_steps": hist}},
-            "root_quat_hist": {"root_quat_hist": {"_target_": "supermimic.root_quat_history", "history_steps": hist}},
-            "ref_joint_pos": {"ref_joint_pos": {"_target_": "supermimic.ref_joint_pos", "future_steps": steps}},
-            "ref_root": {"ref_root": {"_target_": "supermimic.ref_anchor", "future_steps": steps}},
+            "proprio": {"proprio": {"_target_": "dynamimic.proprio_history", "history_steps": hist}},
+            "root_quat_hist": {"root_quat_hist": {"_target_": "dynamimic.root_quat_history", "history_steps": hist}},
+            "ref_joint_pos": {"ref_joint_pos": {"_target_": "dynamimic.ref_joint_pos", "future_steps": steps}},
+            "ref_root": {"ref_root": {"_target_": "dynamimic.ref_anchor", "future_steps": steps}},
         },
     }
 

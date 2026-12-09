@@ -3,9 +3,9 @@ requires = ["setuptools>=68"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "supermimic"
+name = "dynamimic"
 version = "0.1.0"
-description = "Streamlined SuperMimic/PartyMimic humanoid whole-body motion tracking (joint interface, ref skip, value-gradient consistency) on bundled ThirdParty/mjlab."
+description = "DynaMimic physics-informed differentiable world model + ODE policy for humanoid whole-body motion tracking on ThirdParty/mjlab."
 requires-python = ">=3.11,<3.15"
 dependencies = [
   "torch>=2.14.0",

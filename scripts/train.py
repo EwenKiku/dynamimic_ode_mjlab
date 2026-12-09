@@ -1,7 +1,7 @@
-"""Train streamlined SuperMimic / PartyMimic (joint interface, ODE action head, value-gradient consistency).
+"""Train DynaMimic whole-body motion tracking (physics-informed world model, ODE action head, v_gcons).
 
 Example:
-    python scripts/train.py --robot g1 --log_dir logs/run_ode
+    python scripts/train.py --robot g1 --log_dir logs/g1_dynamimic
 """
 
 from __future__ import annotations
@@ -10,19 +10,21 @@ import argparse
 import os
 import sys
 
+os.environ.setdefault("TRITON_DEFAULT_FP_FUSION", "1")
+
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 for p in (os.path.join(ROOT, "ThirdParty", "mjlab", "src"), os.path.join(ROOT, "src")):
     if p not in sys.path:
         sys.path.insert(0, p)
 
-from supermimic import SuperMimicRunner, TrainCfg  # noqa: E402
+from dynamimic import DynaMimicRunner, TrainCfg  # noqa: E402
 
 ON = argparse.BooleanOptionalAction
 
 
 def parse_args() -> TrainCfg:
     d = TrainCfg()
-    p = argparse.ArgumentParser(description="Train streamlined SuperMimic/PartyMimic on ThirdParty/mjlab.")
+    p = argparse.ArgumentParser(description="Train DynaMimic humanoid motion tracking on ThirdParty/mjlab.")
     p.add_argument("--robot", type=str, default=d.robot, help="robot package under assets/ (default: g1)")
     p.add_argument("--motion_dir", type=str, default=d.motion_dir, help="directory of .npz or .csv motion clips (defaults to robot's assets/motions dir)")
     p.add_argument("--log_dir", type=str, default=d.log_dir)
@@ -59,6 +61,9 @@ def parse_args() -> TrainCfg:
     p.add_argument("--div_tau", type=float, default=d.div_tau)
 
     # World model
+    p.add_argument("--wm_type", type=str, default=d.wm_type, choices=("dynamimic", "supermimic"), help="world model type (default: dynamimic)")
+    p.add_argument("--wm_wrench_weight", type=float, default=d.wm_wrench_weight, help="DynaMimic contact wrench loss weight")
+    p.add_argument("--wm_res_weight", type=float, default=d.wm_res_weight, help="DynaMimic residual generalized force regularization weight")
     p.add_argument("--wm_hidden", type=str, default=d.wm_hidden)
     p.add_argument("--wm_mirror", type=float, default=d.wm_mirror)
     p.add_argument("--wm_window", type=int, default=d.wm_window)
@@ -112,7 +117,7 @@ def parse_args() -> TrainCfg:
 
 def main() -> None:
     cfg = parse_args()
-    runner = SuperMimicRunner(cfg)
+    runner = DynaMimicRunner(cfg)
     runner.train()
 
 

@@ -1,4 +1,4 @@
-"""Play back or batch-evaluate a trained SuperMimic checkpoint on ThirdParty/mjlab.
+"""Play back or batch-evaluate a trained DynaMimic checkpoint on ThirdParty/mjlab.
 
 Examples:
     # Interactive MuJoCo playback with a translucent reference ghost robot (anchored to robot XY + yaw)
@@ -25,18 +25,18 @@ import mujoco  # noqa: E402
 import numpy as np  # noqa: E402
 import torch  # noqa: E402
 
-from supermimic import SuperMimicRunner, build_policy_from_ckpt  # noqa: E402
-from supermimic.dr import XiLayout  # noqa: E402
-from supermimic.env import TrackingSim, make_sim  # noqa: E402
-from supermimic.kinematics import Kinematics  # noqa: E402
-from supermimic.mdp import MAX_STEP_REWARD, MDP  # noqa: E402
-from supermimic.motion import CONTROL_DT, MotionLib  # noqa: E402
-from supermimic.robot import RobotSpec, get_robot  # noqa: E402
-from supermimic.rotations import mat_to_quat, mm3, yaw_mat  # noqa: E402
+from dynamimic import DynaMimicRunner, build_policy_from_ckpt  # noqa: E402
+from dynamimic.dr import XiLayout  # noqa: E402
+from dynamimic.env import TrackingSim, make_sim  # noqa: E402
+from dynamimic.kinematics import Kinematics  # noqa: E402
+from dynamimic.mdp import MAX_STEP_REWARD, MDP  # noqa: E402
+from dynamimic.motion import CONTROL_DT, MotionLib  # noqa: E402
+from dynamimic.robot import RobotSpec, get_robot  # noqa: E402
+from dynamimic.rotations import mat_to_quat, mm3, yaw_mat  # noqa: E402
 
 
 def parse_args() -> argparse.Namespace:
-    p = argparse.ArgumentParser(description="Play (with ghost robot) or evaluate a trained SuperMimic policy.")
+    p = argparse.ArgumentParser(description="Play (with ghost robot) or evaluate a trained DynaMimic policy.")
     p.add_argument("--ckpt", type=str, required=True, help="checkpoint .pt file")
     p.add_argument("--robot", type=str, default=None, help="override robot name (defaults to checkpoint's robot)")
     p.add_argument("--motion_dir", type=str, default=None, help="directory of .npz or .csv motion clips")
@@ -196,7 +196,7 @@ def main() -> None:
     robot_name = args.robot or ck["args"].get("robot", "g1")
 
     if args.eval:
-        res = SuperMimicRunner.evaluate_checkpoint(
+        res = DynaMimicRunner.evaluate_checkpoint(
             args.ckpt,
             robot_name=robot_name,
             motion_dir=args.motion_dir or ck["args"].get("motion_dir"),
