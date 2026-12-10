@@ -55,6 +55,8 @@ class RewardCfg:
     term_tilt: float = 0.8
     w_wrist: float = 0.0
     wrist_std: float = 0.05
+    w_joint_pos: float = 0.5
+    joint_pos_std: float = 0.5
 
 
 def flatten_state(S) -> torch.Tensor:
@@ -94,6 +96,7 @@ class MDP:
         xi_dim: int,
         sensing: SensingCfg = SensingCfg(),
         cfg: RewardCfg = RewardCfg(),
+        wrist_bodies: tuple[str, ...] = (),
     ):
         self.kin, self.motion, self.cfg = kin, motion, cfg
         self.default_q = default_q
@@ -105,8 +108,9 @@ class MDP:
         self.obs_dim, self.xi_dim = obs_dim(J), xi_dim
         self.critic_extra = J + len(kin.tracked_idx) * 3 + 3 + 6 + self.xi_dim
         self.obs_noise = obs_noise(sensing, J).to(dev)
-        self.wrists = [j for j, i in enumerate(kin.tracked_idx) if "_wrist_" in kin.body_names[i]]
-        assert cfg.w_wrist == 0 or len(self.wrists) == 2, self.wrists
+        tracked_names = [kin.body_names[i] for i in kin.tracked_idx]
+        self.wrists = [tracked_names.index(b) for b in wrist_bodies if b in tracked_names]
+        assert cfg.w_wrist == 0 or len(self.wrists) == 2, f"w_wrist > 0 requires 2 wrist_bodies in tracked_bodies, got {wrist_bodies}"
         self.feet: list[int] = []
 
     def obs(self, S, a_prev, xi, f) -> torch.Tensor:
@@ -151,6 +155,9 @@ class MDP:
         if c.w_wrist > 0:
             e_wr = ((ref_bp - bp)[..., self.wrists, :] ** 2).sum(-1).mean(-1)
             r_track = r_track + c.w_wrist * torch.exp(-e_wr / c.wrist_std**2)
+        if c.w_joint_pos > 0:
+            e_q = ((m.q[f] - q) ** 2).mean(-1)
+            r_track = r_track + c.w_joint_pos * torch.exp(-e_q / c.joint_pos_std**2)
 
         r_rate = ((a - a_prev) ** 2).sum(-1)
         r_lim = (torch.relu(q - self.soft_hi) + torch.relu(self.soft_lo - q)).sum(-1)

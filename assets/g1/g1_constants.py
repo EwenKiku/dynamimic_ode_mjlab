@@ -11,8 +11,9 @@ from mjlab.actuator import BuiltinPositionActuatorCfg
 from mjlab.entity import EntityArticulationInfoCfg, EntityCfg
 from mjlab.utils.actuator import ElectricActuator, reflected_inertia_from_two_stage_planetary
 from mjlab.utils.spec_config import CollisionCfg
-
-from dynamimic.robot import MotionArrays, RobotSpec
+from dynamimic.dr import DomainRandCfg
+from dynamimic.motion import make_pkl_loader
+from dynamimic.robot import RobotSpec
 
 G1_DIR = Path(__file__).resolve().parent
 ASSETS_DIR = G1_DIR.parent
@@ -196,14 +197,6 @@ def _resolve_action_scale(joint_names: tuple[str, ...]) -> dict[str, float]:
     return out
 
 
-def load_lafan1_csv(path: str) -> MotionArrays:
-    """LAFAN1 G1 retarget CSV: 30 fps rows of root position, root quat (xyzw), 29 joint angles."""
-    raw = np.loadtxt(path, delimiter=",")
-    p, q_xyzw, j = raw[:, :3], raw[:, 3:7], raw[:, 7:36]
-    quat = np.concatenate((q_xyzw[:, 3:4], q_xyzw[:, :3]), -1)
-    return p, quat, j, 30.0
-
-
 SPEC = RobotSpec(
     name="g1",
     mjcf_path=str(G1_XML),
@@ -215,6 +208,22 @@ SPEC = RobotSpec(
     com_range=((-0.025, 0.025), (-0.05, 0.05), (-0.05, 0.05)),
     robot_cfg=get_g1_robot_cfg,
     motion_dir=str(MOTION_DIR),
-    motion_glob="*.csv",
-    load_motion=load_lafan1_csv,
+    motion_glob="*.pkl",
+    load_motion=make_pkl_loader(G1_JOINT_NAMES),
+    foot_bodies=("left_ankle_roll_link", "right_ankle_roll_link"),
+    wrist_bodies=("left_wrist_yaw_link", "right_wrist_yaw_link"),
+    mirror_lr=("left_", "right_"),
+    dr=DomainRandCfg(
+        friction_range=(0.3, 1.2),
+        com_mass_range=(0.85, 1.15),
+        link_mass_range=(0.85, 1.15),
+        pd_gain_scale=((".*", (0.85, 1.15), (0.85, 1.15)),),
+        armature_range=(0.85, 1.15),
+        damping_range=(0.85, 1.15),
+        push_interval_s=(3.0, 6.0),
+        push_velocity=(0.5, 0.5, 0.1, 0.2, 0.2, 0.2),
+        wrist_payload=2.0,
+        payload_p0=0.25,
+        act_lag=(1, 4),
+    ),
 )

@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import mujoco_warp as mjwarp
+import numpy as np
 import torch
 import warp as wp
+import mujoco_warp._src.support as mjw_support
+from mujoco_warp._src.types import ContactType as _MjwContactType
+from mujoco_warp._src.types import vec5f as _mjw_vec5f
 from mjlab.entity.data import EntityData
 from mjlab.scene import Scene, SceneCfg
-from mjlab.sensor import ContactMatch, ContactSensorCfg
 from mjlab.sim import MujocoCfg, Simulation, SimulationCfg
 from mjlab.terrains import TerrainEntityCfg
 from mjlab.utils.lab_api.math import quat_apply_inverse
@@ -52,31 +55,79 @@ EntityData.clear_state, Simulation.reset = _clear_state, _sim_reset
 
 DECIMATION = 4  # 4 x 5 ms physics substeps per 50 Hz control step
 PHYSICS_DT = CONTROL_DT / DECIMATION
+_CONTACT_CONSTRAINT_BIT = int(_MjwContactType.CONSTRAINT)
+
+
+@wp.kernel(enable_backward=False)
+def _accumulate_support_wrenches_kernel(
+    opt_cone: int,
+    terrain_body_id: int,
+    geom_bodyid: wp.array(dtype=int),
+    body_to_support: wp.array(dtype=int),
+    support_to_body: wp.array(dtype=int),
+    contact_geom: wp.array(dtype=wp.vec2i),
+    contact_pos: wp.array(dtype=wp.vec3),
+    contact_frame: wp.array(dtype=wp.mat33),
+    contact_friction: wp.array(dtype=_mjw_vec5f),
+    contact_dim: wp.array(dtype=int),
+    contact_efc_address: wp.array2d(dtype=int),
+    contact_worldid: wp.array(dtype=int),
+    contact_type: wp.array(dtype=int),
+    contact_adhesion: wp.array(dtype=float),
+    efc_force: wp.array2d(dtype=float),
+    njmax: int,
+    nacon: wp.array(dtype=int),
+    xpos: wp.array2d(dtype=wp.vec3),
+    f_scale: float,
+    n_scale: float,
+    sub_idx: int,
+    out_w: wp.array4d(dtype=float),
+):
+    """Accumulate world-frame normalized contact wrenches ON each support link from terrain contacts."""
+    cid = wp.tid()
+    if cid >= nacon[0]:
+        return
+    if (contact_type[cid] & _CONTACT_CONSTRAINT_BIT) == 0:
+        return
+    geom = contact_geom[cid]
+    b1 = geom_bodyid[geom[0]]
+    b2 = geom_bodyid[geom[1]]
+    sup = -1
+    sign = 0.0
+    if b1 == terrain_body_id:
+        sup = body_to_support[b2]
+        sign = 1.0
+    elif b2 == terrain_body_id:
+        sup = body_to_support[b1]
+        sign = -1.0
+    if sup < 0:
+        return
+    sbody = support_to_body[sup]
+    wid = contact_worldid[cid]
+    ft = mjw_support.contact_force_fn(
+        opt_cone, contact_frame, contact_friction, contact_dim,
+        contact_efc_address, contact_adhesion, efc_force,
+        njmax, nacon, wid, cid, False,
+    )
+    ft = ft * sign
+    frameT = wp.transpose(contact_frame[cid])
+    f_g = frameT * wp.spatial_top(ft)
+    t_g = frameT * wp.spatial_bottom(ft)
+    n_b = t_g + wp.cross(contact_pos[cid] - xpos[wid, sbody], f_g)
+    wp.atomic_add(out_w, wid, sub_idx, sup, 0, f_g[0] * f_scale)
+    wp.atomic_add(out_w, wid, sub_idx, sup, 1, f_g[1] * f_scale)
+    wp.atomic_add(out_w, wid, sub_idx, sup, 2, f_g[2] * f_scale)
+    wp.atomic_add(out_w, wid, sub_idx, sup, 3, n_b[0] * n_scale)
+    wp.atomic_add(out_w, wid, sub_idx, sup, 4, n_b[1] * n_scale)
+    wp.atomic_add(out_w, wid, sub_idx, sup, 5, n_b[2] * n_scale)
 
 
 def make_scene_cfg(robot: RobotSpec, num_envs: int, support_bodies: tuple[str, ...] | list[str] | None = None) -> SceneCfg:
-    sensors = ()
-    if support_bodies:
-        sensors = (
-            ContactSensorCfg(
-                name="support_contact",
-                primary=ContactMatch(
-                    mode="body",
-                    pattern=tuple(f"^{b}$" for b in support_bodies),
-                    entity="robot",
-                ),
-                secondary=ContactMatch(mode="body", pattern="terrain"),
-                fields=("force", "torque", "pos"),
-                reduce="netforce",
-                num_slots=1,
-            ),
-        )
     return SceneCfg(
         num_envs=num_envs,
         env_spacing=0.0,
         terrain=TerrainEntityCfg(terrain_type="plane"),
         entities={"robot": robot.robot_cfg()},
-        sensors=sensors,
     )
 
 
@@ -127,26 +178,39 @@ class TrackingSim:
         self.support_bodies = list(support_bodies) if support_bodies else None
         self.scene = Scene(make_scene_cfg(robot, num_envs, self.support_bodies), device=device)
         self.sim = Simulation(num_envs=num_envs, cfg=sim_cfg, model=self.scene.compile(), device=device)
+        if hasattr(self.sim.wp_model.opt, "warn_overflow") and hasattr(mjwarp, "OverflowType"):
+            self.sim.wp_model.opt.warn_overflow &= ~int(mjwarp.OverflowType.EPA_HORIZON)
         self.scene.initialize(mj_model=self.sim.mj_model, model=self.sim.model, data=self.sim.data)
         self.robot = self.scene["robot"]
         assert list(self.robot.joint_names) == list(robot.joint_names), self.robot.joint_names
 
-        # Optional per-link contact wrench sensor for DynaMimic world-model supervision
-        self.contact_sensor = self.scene["support_contact"] if self.support_bodies else None
-        self._support_sensor_perm: torch.Tensor | None = None
-        self._support_mj_body_ids: torch.Tensor | None = None
-        self._wrench_sign: float = -1.0  # MuJoCo netforce points primary->secondary; negate for force ON link
+        # Optional direct Warp per-link contact wrench accumulator for DynaMimic supervision
+        self._wp_device = wp.device_from_torch(torch.device(device))
+        self._terrain_body_id: int = -1
+        self._body_to_support_wp = None
+        self._support_to_body_wp = None
         self._wrench_f_scale: float = 1.0
         self._wrench_n_scale: float = 1.0
-        if self.contact_sensor is not None and self.support_bodies is not None:
-            pnames = [n.split("/")[-1] for n in self.contact_sensor.primary_names]
-            self._support_sensor_perm = torch.tensor(
-                [pnames.index(b) for b in self.support_bodies], dtype=torch.long, device=device
-            )
+        if self.support_bodies is not None:
+            mj_m = self.sim.mj_model
+            self._terrain_body_id = int(mj_m.body("terrain").id)
             ent_bnames = list(self.robot.body_names)
             local_ids = [ent_bnames.index(b) for b in self.support_bodies]
-            self._support_mj_body_ids = self.robot.indexing.body_ids[local_ids].to(device)
-            mj_m = self.sim.mj_model
+            support_mj_ids = self.robot.indexing.body_ids[local_ids].cpu().tolist()
+            b2s = np.full(mj_m.nbody, -1, dtype=np.int32)
+            for c, bid in enumerate(support_mj_ids):
+                b2s[bid] = c
+            # Also map fixed child bodies (body_jntnum == 0) to their nearest movable support ancestor
+            for bid in range(1, mj_m.nbody):
+                if b2s[bid] >= 0 or mj_m.body_jntnum[bid] != 0:
+                    continue
+                anc = int(mj_m.body_parentid[bid])
+                while anc > 0 and mj_m.body_jntnum[anc] == 0:
+                    anc = int(mj_m.body_parentid[anc])
+                if anc > 0 and b2s[anc] >= 0:
+                    b2s[bid] = b2s[anc]
+            self._body_to_support_wp = wp.array(b2s, dtype=int, device=self._wp_device)
+            self._support_to_body_wp = wp.array(np.array(support_mj_ids, dtype=np.int32), dtype=int, device=self._wp_device)
             tot_m = float(mj_m.body_mass[self.robot.indexing.body_ids.cpu().numpy()].sum())
             g_mag = float(torch.tensor(mj_m.opt.gravity, dtype=torch.float32).norm().item())
             weight = tot_m * g_mag
@@ -179,6 +243,11 @@ class TrackingSim:
         self.ep_disc_ret = torch.zeros(self.N, device=dev)
         self.ep_ret = torch.zeros(self.N, device=dev)
         self.G_max = MAX_STEP_REWARD / (1 - gamma)
+        self.push_enabled = robot.dr.push_interval_s is not None and self.randomize
+        self.push_timer = torch.zeros(self.N, device=dev)
+        if self.push_enabled:
+            assert robot.dr.push_interval_s is not None
+            self.push_timer.uniform_(*robot.dr.push_interval_s)
 
         # Reset sampling statistics (diversity floor + return softmax + failure-predecessor share)
         self.bin_G = torch.zeros(motion.num_bins, device=dev)
@@ -277,6 +346,8 @@ class TrackingSim:
         self.start_bin[env_ids] = bins
         self.ep_disc_ret.index_fill_(0, env_ids, 0.0)
         self.ep_ret.index_fill_(0, env_ids, 0.0)
+        if self.push_enabled and self.spec.dr.push_interval_s is not None:
+            self.push_timer[env_ids] = torch.empty(n, device=dev).uniform_(*self.spec.dr.push_interval_s)
         self.randomizer.reset(self.xi, env_ids)
 
     def reset_masked(self, mask: torch.Tensor) -> None:
@@ -327,7 +398,27 @@ class TrackingSim:
         self.start_bin.copy_(torch.where(d, bins, self.start_bin))
         self.ep_disc_ret.masked_fill_(d, 0.0)
         self.ep_ret.masked_fill_(d, 0.0)
+        if self.push_enabled and c.push_interval_s is not None:
+            new_t = torch.empty(N, device=dev).uniform_(*c.push_interval_s)
+            self.push_timer.copy_(torch.where(d, new_t, self.push_timer))
         self.randomizer.reset_masked(self.xi, d)
+
+    def _push_masked(self, done: torch.Tensor) -> torch.Tensor:
+        """CUDA-graph-safe root velocity kicks at random intervals (applied after s1 is recorded)."""
+        c = self.spec.dr
+        assert c.push_interval_s is not None
+        self.push_timer.sub_(CONTROL_DT)
+        due = (self.push_timer <= 0.0) & ~done
+        kick = torch.stack([torch.empty(self.N, device=self.device).uniform_(-h, h) for h in c.push_velocity], -1)
+        idx = self.robot.indexing
+        root_quat = self.sim.data.qpos[:, idx.free_joint_q_adr][:, 3:7]
+        va = idx.free_joint_v_adr
+        dv = torch.cat((kick[:, :3], quat_apply_inverse(root_quat, kick[:, 3:6])), -1)
+        qvel = self.sim.data.qvel
+        qvel[:, va] = torch.where(due.unsqueeze(-1), qvel[:, va] + dv, qvel[:, va])
+        new_t = torch.empty(self.N, device=self.device).uniform_(*c.push_interval_s)
+        self.push_timer.copy_(torch.where(due, new_t, self.push_timer))
+        return due
 
     def step_core(self, a: torch.Tensor) -> dict[str, torch.Tensor]:
         """Step physics by DECIMATION substeps without host syncs."""
@@ -345,22 +436,38 @@ class TrackingSim:
         else:
             self.robot.set_joint_position_target(target)
 
-        wrenches_sub: list[torch.Tensor] | None = [] if self.contact_sensor is not None else None
+        w_all: torch.Tensor | None = (
+            torch.zeros((self.N, DECIMATION, len(self.support_bodies), 6), dtype=torch.float32, device=self.device)
+            if self._body_to_support_wp is not None and self.support_bodies is not None
+            else None
+        )
+        w_all_wp = wp.from_torch(w_all, dtype=wp.float32, requires_grad=False) if w_all is not None else None
         for k in range(DECIMATION):
             if lagged:
                 self.robot.set_joint_position_target(torch.where(k < lag, self.prev_target, target))
             self.scene.write_data_to_sim()
             self.sim.step()
             self.scene.update(PHYSICS_DT)
-            if wrenches_sub is not None:
-                cd = self.contact_sensor.data
-                perm = self._support_sensor_perm
-                f_k = cd.force[:, perm, :] * self._wrench_sign
-                t_k = cd.torque[:, perm, :] * self._wrench_sign
-                c_k = cd.pos[:, perm, :]
-                p_b = self.sim.data.xpos[:, self._support_mj_body_ids, :]
-                n_b = t_k + torch.cross(c_k - p_b, f_k, dim=-1)
-                wrenches_sub.append(torch.cat((f_k * self._wrench_f_scale, n_b * self._wrench_n_scale), -1))
+            if w_all_wp is not None:
+                d_wp, m_wp = self.sim.wp_data, self.sim.wp_model
+                tc = torch.cuda.current_stream(self.device)
+                ws = wp.get_stream(self._wp_device)
+                stream = ws if ws.cuda_stream == tc.cuda_stream else wp.stream_from_torch(tc)
+                wp.launch(
+                    _accumulate_support_wrenches_kernel,
+                    dim=d_wp.naconmax,
+                    inputs=[
+                        int(m_wp.opt.cone), self._terrain_body_id, m_wp.geom_bodyid,
+                        self._body_to_support_wp, self._support_to_body_wp,
+                        d_wp.contact.geom, d_wp.contact.pos, d_wp.contact.frame, d_wp.contact.friction,
+                        d_wp.contact.dim, d_wp.contact.efc_address, d_wp.contact.worldid, d_wp.contact.type,
+                        d_wp.contact.adhesion, d_wp.efc.force, int(d_wp.njmax), d_wp.nacon, d_wp.xpos,
+                        float(self._wrench_f_scale), float(self._wrench_n_scale), k,
+                    ],
+                    outputs=[w_all_wp],
+                    stream=stream,
+                    device=self._wp_device,
+                )
         if lagged:
             self.prev_target.copy_(target)
 
@@ -387,8 +494,9 @@ class TrackingSim:
             "s": s, "a": a.clone(), "a_prev": a_prev, "f": f, "s1": s1, "r": r,
             "term": term, "done": done, "ep_step": ep_step, "xi": xi, "cut": done,
         }
-        if wrenches_sub is not None:
-            w_all = torch.stack(wrenches_sub, 1)  # (N, 4, |C|, 6) normalized
+        if self.push_enabled:
+            res["cut"] = done | self._push_masked(done)
+        if w_all is not None:
             w_all = torch.where(bad.view(-1, 1, 1, 1), torch.zeros_like(w_all), w_all)
             res["w"] = w_all
         return res

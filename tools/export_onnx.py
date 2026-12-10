@@ -23,7 +23,7 @@ import yaml  # noqa: E402
 import dynamimic.networks as networks  # noqa: E402
 from dynamimic import build_policy_from_ckpt  # noqa: E402
 from dynamimic.kinematics import Kinematics  # noqa: E402
-from dynamimic.motion import CONTROL_DT, MotionLib, load_npz  # noqa: E402
+from dynamimic.motion import CONTROL_DT, MotionLib  # noqa: E402
 from dynamimic.networks import Policy  # noqa: E402
 from dynamimic.robot import RobotSpec, get_robot  # noqa: E402
 from dynamimic.rotations import mat_to_6d, mat_to_quat, mm3, mv3, quat_to_mat, quat_to_rotvec, yaw_mat  # noqa: E402
@@ -147,8 +147,6 @@ def main() -> None:
     md = Path(md_path)
     if md.is_dir():
         files, loader = sorted(md.glob(spec.motion_glob))[:8], spec.load_motion
-        if not files:
-            files, loader = sorted(md.glob("*.npz"))[:8], load_npz
         if files:
             kin = Kinematics(spec, "cpu")
             motion = MotionLib([str(f) for f in files], kin, "cpu", loader)
@@ -194,7 +192,6 @@ def main() -> None:
                 "onnx": str(out),
                 "yaml": str(out.with_suffix(".yaml")),
                 "robot": spec.name,
-                "action_head": pi.action_head,
                 "future": K,
                 "history": H,
                 "geometry_max_err": geo_err,

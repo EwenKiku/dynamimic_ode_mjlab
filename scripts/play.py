@@ -39,7 +39,7 @@ def parse_args() -> argparse.Namespace:
     p = argparse.ArgumentParser(description="Play (with ghost robot) or evaluate a trained DynaMimic policy.")
     p.add_argument("--ckpt", type=str, required=True, help="checkpoint .pt file")
     p.add_argument("--robot", type=str, default=None, help="override robot name (defaults to checkpoint's robot)")
-    p.add_argument("--motion_dir", type=str, default=None, help="directory of .npz or .csv motion clips")
+    p.add_argument("--motion_dir", type=str, default=None, help="directory of .pkl motion clips")
     p.add_argument("--eval", action="store_true", help="batch-evaluate all clips in motion_dir on GPU (no viewer)")
     p.add_argument("--out", type=str, default=None, help="with --eval: save full JSON metrics to this file")
     p.add_argument("--clip_idx", type=int, default=0, help="clip index to play (interactive / single-clip mode)")

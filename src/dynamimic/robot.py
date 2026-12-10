@@ -47,7 +47,10 @@ class RobotSpec:
     sensing: SensingCfg = field(default_factory=SensingCfg)
     njmax: int = 500
     nconmax: int = 128
-    mirror_sign: tuple[float, ...] | None = None
+    foot_bodies: tuple[str, ...] = () # 如 ("left_ankle_roll_link", "right_ankle_roll_link")
+    wrist_bodies: tuple[str, ...] = ()  # ordered (left_wrist, right_wrist) 即 (left_elbow, right_elbow)
+    mirror_lr: tuple[str, str] = ("left_", "right_") # 左右对称命名的互换标记，如 ("L_", "R_")
+    mirror_sign: tuple[float, ...] | None = None 
 
     @property
     def num_joints(self) -> int:

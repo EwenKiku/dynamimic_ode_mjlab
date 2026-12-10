@@ -13,7 +13,7 @@ def fields(num_j: int, xi_dim: int, num_support: int = 0) -> dict[str, tuple]:
         "s1": (state_dim(num_j), torch.float32),
         "a": (num_j, torch.float32),
         "a_prev": (num_j, torch.float32),
-        "xi": (xi_dim, torch.float32),
+        "xi": (xi_dim, torch.float16),
         "r": ((), torch.float32),
         "f": ((), torch.long),
         "ep_step": ((), torch.int32),
@@ -64,6 +64,7 @@ class ReplayBuffer:
         e = env.unsqueeze(-1).expand_as(rows)
         keys = ("s", "s1", "a", "a_prev", "xi", "cut")
         out = {key: self.data[key][rows, e] for key in keys}
+        out["xi"] = out["xi"].float()
         if "w" in self.fields:
             out["w"] = self.data["w"][rows, e].float()
         d = out["cut"].float()
@@ -82,8 +83,10 @@ class ReplayBuffer:
         hrows = self._row(age.unsqueeze(-1) - back)
         henv = env.unsqueeze(-1).expand_as(hrows)
         start = {k: self.data[k][row, env] for k in ("s", "a_prev", "xi", "f")}
+        start["xi"] = start["xi"].float()
         start["age"], start["env"] = age, env
         hist_d = {k: self.data[k][hrows, henv] for k in ("s", "a_prev", "xi", "f")}
+        hist_d["xi"] = hist_d["xi"].float()
         return start, hist_d
 
     def forward_from(self, age: torch.Tensor, env: torch.Tensor, k: int, keys: tuple[str, ...]):

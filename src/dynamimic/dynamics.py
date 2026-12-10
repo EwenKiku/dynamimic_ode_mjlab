@@ -15,7 +15,7 @@ import numpy as np
 import torch
 
 from .robot import RobotSpec
-from .rotations import axis_angle_to_mat, mm3, mv3, quat_to_mat, skew, so3_exp
+from .rotations import axis_angle_to_mat, mat_to_quat, mm3, mv3, quat_to_mat, skew, so3_exp
 
 
 def _geom_max_lever(m: mujoco.MjModel, g: int) -> float:
@@ -38,7 +38,7 @@ def _geom_max_lever(m: mujoco.MjModel, g: int) -> float:
 
 
 def discover_support_bodies(m: mujoco.MjModel, body_names: list[str]) -> tuple[list[str], list[float]]:
-    """Find all movable robot bodies that own at least one collision geom, plus lever-arm bounds."""
+    """Find all movable robot bodies that own (directly or via fixed children) collision geoms, plus lever bounds."""
     name_to_local = {n: i for i, n in enumerate(body_names)}
     lever_by_local: dict[int, float] = {}
     for g in range(m.ngeom):
@@ -47,13 +47,22 @@ def discover_support_bodies(m: mujoco.MjModel, body_names: list[str]) -> tuple[l
         bid = int(m.geom_bodyid[g])
         if bid <= 0:
             continue
-        bname = m.body(bid).name
-        # Strip entity prefix (e.g. "robot/pelvis" -> "pelvis") if compiled via mjlab Scene
-        short = bname.split("/")[-1]
+        # Walk up through any fixed child bodies to the nearest movable ancestor in body_names
+        extra_offset = 0.0
+        cur = bid
+        while cur > 0:
+            short = m.body(cur).name.split("/")[-1]
+            if short in name_to_local:
+                break
+            extra_offset += float(np.linalg.norm(m.body_pos[cur]))
+            cur = int(m.body_parentid[cur])
+        if cur <= 0:
+            continue
+        short = m.body(cur).name.split("/")[-1]
         if short not in name_to_local:
             continue
         loc = name_to_local[short]
-        lever = _geom_max_lever(m, g)
+        lever = _geom_max_lever(m, g) + extra_offset
         if loc not in lever_by_local or lever > lever_by_local[loc]:
             lever_by_local[loc] = lever
     ordered = sorted(lever_by_local.keys())
@@ -80,6 +89,7 @@ class RigidBodyDynamics:
         device: str,
         xi_slices: dict[str, slice],
         support_bodies: tuple[str, ...] | list[str] | None = None,
+        link_bodies: list[str] | None = None,
     ):
         self.device = device
         self.J = robot.num_joints
@@ -113,11 +123,20 @@ class RigidBodyDynamics:
                 parent.append(-1)
                 joint_idx.append(-1)
                 mj_body_ids.append(b)
+                off_p = mj_model.body_pos[b].copy()
+                off_q = mj_model.body_quat[b].copy()
             elif jtype == int(mujoco.mjtJoint.mjJNT_HINGE):
                 jshort = mj_model.joint(jid).name.split("/")[-1]
                 if jshort not in jname_to_idx:
                     continue
                 pb = int(mj_model.body_parentid[b])
+                off_p = mj_model.body_pos[b].copy()
+                off_R = quat_to_mat(torch.tensor(mj_model.body_quat[b], dtype=torch.float64)).numpy()
+                while pb > 0 and pb not in mj_to_local:
+                    pR = quat_to_mat(torch.tensor(mj_model.body_quat[pb], dtype=torch.float64)).numpy()
+                    off_p = mj_model.body_pos[pb] + pR @ off_p
+                    off_R = pR @ off_R
+                    pb = int(mj_model.body_parentid[pb])
                 if pb not in mj_to_local:
                     raise RuntimeError(f"Non-movable parent for body {full_name}")
                 mj_to_local[b] = len(bodies)
@@ -125,6 +144,7 @@ class RigidBodyDynamics:
                 parent.append(mj_to_local[pb])
                 joint_idx.append(jname_to_idx[jshort])
                 mj_body_ids.append(b)
+                off_q = mat_to_quat(torch.tensor(off_R, dtype=torch.float64)).numpy()
             else:
                 continue
 
@@ -133,8 +153,8 @@ class RigidBodyDynamics:
                 raise RuntimeError(f"Non-zero joint offset {jpos} on {full_name} is not supported")
 
             axes.append(mj_model.jnt_axis[jid].copy())
-            offs_p.append(mj_model.body_pos[b].copy())
-            offs_q.append(mj_model.body_quat[b].copy())
+            offs_p.append(off_p)
+            offs_q.append(off_q)
             masses.append(float(mj_model.body_mass[b]))
             ipos.append(mj_model.body_ipos[b].copy())
 
@@ -218,13 +238,37 @@ class RigidBodyDynamics:
         self.g_mag = float(np.linalg.norm(mj_model.opt.gravity))
         self.weight = self.total_mass * self.g_mag
 
-        # DR body indices (torso CoM offset and optional wrist payload)
+        # DR body indices (torso CoM offset, mass/inertia scaling, and optional wrist payload)
         self.com_body_local = bodies.index(robot.com_body)
+        self.body_mass_xi_idx: list[int] = [-1] * self.num_bodies
+        if "com_mass" in xi_slices:
+            self.body_mass_xi_idx[self.com_body_local] = int(xi_slices["com_mass"].start)
+        if "link_mass" in xi_slices:
+            assert link_bodies is not None, "link_mass DR requires link_bodies from XiLayout"
+            lm_start = int(xi_slices["link_mass"].start)
+            for k, bname in enumerate(link_bodies):
+                short = bname.split("/")[-1]
+                if short in bodies:
+                    self.body_mass_xi_idx[bodies.index(short)] = lm_start + k
         self.wrist_body_locals: tuple[int, int] | None = None
         if "payload" in xi_slices:
-            wn = [n for n in robot.tracked_bodies if "_wrist_" in n]
-            wn = [next(n for n in wn if n.startswith(s)) for s in ("left", "right")]
-            self.wrist_body_locals = (bodies.index(wn[0]), bodies.index(wn[1]))
+            wn = list(robot.wrist_bodies)
+            assert len(wn) == 2, f"payload DR requires 2 robot.wrist_bodies (left, right), got {wn}"
+
+            def _resolve_movable_local(name: str) -> int:
+                if name in bodies:
+                    return bodies.index(name)
+                # Fixed child body (e.g. l_wrist_link -> l_elbow_link): walk up to nearest movable ancestor
+                for b in range(1, mj_model.nbody):
+                    if mj_model.body(b).name.split("/")[-1] == name:
+                        cur = int(mj_model.body_parentid[b])
+                        while cur > 0 and cur not in mj_to_local:
+                            cur = int(mj_model.body_parentid[cur])
+                        if cur in mj_to_local:
+                            return mj_to_local[cur]
+                raise ValueError(f"wrist_body '{name}' not found in MJCF movable hierarchy")
+
+            self.wrist_body_locals = (_resolve_movable_local(wn[0]), _resolve_movable_local(wn[1]))
 
         # Joint-level armature, passive damping, PD actuator gains & effort limits
         armature = np.zeros(self.J, dtype=np.float32)
@@ -266,17 +310,19 @@ class RigidBodyDynamics:
         self.alpha = torch.tensor(robot.action_scale_list(), dtype=torch.float32, device=device)
         self._eye3 = torch.eye(3, dtype=torch.float32, device=device)
         self._warp_model = None
+        self._warp_support_kin = None
+        self._warp_substep = None
         if str(device).startswith("cuda"):
-            from .warp_dynamics import WarpDynamicsModel
+            from .warp_dynamics import WarpDynamicsModel, warp_substep, warp_support_kinematics
 
             self._warp_model = WarpDynamicsModel(self)
+            self._warp_support_kin = warp_support_kinematics
+            self._warp_substep = warp_substep
 
     def support_kinematics(self, S) -> tuple[torch.Tensor, torch.Tensor]:
         """World positions ``(B, |C|, 3)`` and linear velocities ``(B, |C|, 3)`` of candidate support links."""
         if self._warp_model is not None and S[0].is_cuda:
-            from .warp_dynamics import warp_support_kinematics
-
-            return warp_support_kinematics(self._warp_model, S)
+            return self._warp_support_kin(self._warp_model, S)
         return self._support_kinematics_torch(S)
 
     def _support_kinematics_torch(self, S) -> tuple[torch.Tensor, torch.Tensor]:
@@ -309,7 +355,18 @@ class RigidBodyDynamics:
         return com_off, payload
 
     def total_weight(self, xi: torch.Tensor) -> torch.Tensor:
-        """Total robot weight ``m_tot * g`` (accounting for wrist payload DR if present), shape ``(..., 1)``."""
+        """Total robot weight ``m_tot * g`` (accounting for mass-scale & wrist payload DR), shape ``(..., 1)``."""
+        has_mass_scale = any(idx >= 0 for idx in self.body_mass_xi_idx)
+        if has_mass_scale:
+            m_tot = torch.zeros(xi.shape[:-1] + (1,), dtype=xi.dtype, device=xi.device)
+            for i, xi_idx in enumerate(self.body_mass_xi_idx):
+                if xi_idx >= 0:
+                    m_tot = m_tot + self.mass[i] * xi[..., xi_idx : xi_idx + 1]
+                else:
+                    m_tot = m_tot + self.mass[i]
+            if "payload" in self.xi_slices:
+                m_tot = m_tot + xi[..., self.xi_slices["payload"]].sum(-1, keepdim=True)
+            return m_tot * self.g_mag
         if "payload" in self.xi_slices:
             extra_m = xi[..., self.xi_slices["payload"]].sum(-1, keepdim=True)
             return (self.total_mass + extra_m) * self.g_mag
@@ -383,8 +440,15 @@ class RigidBodyDynamics:
 
             P[i], Rs[i], W[i], A_w[i], av[i], aw[i] = pi, Ri, wi, axis_w, avi, awi
 
-            # Mass (with optional wrist payload DR)
-            mi = self.mass[i].expand(*batch_shape, 1)
+            # Mass & inertia (with optional com_mass / link_mass scaling and wrist payload DR)
+            ms_idx = self.body_mass_xi_idx[i]
+            if ms_idx >= 0:
+                ms = xi[..., ms_idx : ms_idx + 1]
+                mi = self.mass[i] * ms
+                I_loc = self.inertia[i] * ms.unsqueeze(-1)
+            else:
+                mi = self.mass[i].expand(*batch_shape, 1)
+                I_loc = self.inertia[i]
             if payload is not None and self.wrist_body_locals is not None:
                 if i == self.wrist_body_locals[0]:
                     mi = mi + payload[..., 0:1]
@@ -399,7 +463,7 @@ class RigidBodyDynamics:
                 rc_i = mv3(Ri, ipos_i)
 
             # World inertia tensor about CoM
-            I_w = mm3(mm3(Ri, self.inertia[i]), Ri.transpose(-1, -2))
+            I_w = mm3(mm3(Ri, I_loc), Ri.transpose(-1, -2))
 
             # RNEA inertial wrench about body origin p_i
             ac_i = avi + torch.cross(awi, rc_i, dim=-1) + torch.cross(wi, torch.cross(wi, rc_i, dim=-1), dim=-1)
@@ -457,12 +521,13 @@ class RigidBodyDynamics:
         M_jj_grid: list[list[torch.Tensor]] = [[zero1] * self.J for _ in range(self.J)]
         M_base_cols: list[torch.Tensor] = [None] * self.J  # type: ignore[list-item]
 
+        arm_eff = self.armature * xi[..., self.xi_slices["armature"]] if "armature" in self.xi_slices else self.armature
         for i in range(1, nb):
             j = self.joint_idx[i]
             ai = A_w[i]
             P_mom = torch.cross(ai, h_sub[i], dim=-1)  # linear momentum of subtree i
             L_mom = mv3(J_sub[i], ai)  # angular momentum about p_i
-            M_jj_grid[j][j] = (ai * L_mom).sum(-1) + self.armature[j]
+            M_jj_grid[j][j] = (ai * L_mom).sum(-1) + arm_eff[..., j]
 
             curr = i
             for anc in self.ancestors[i]:
@@ -509,9 +574,7 @@ class RigidBodyDynamics:
     ):
         """One semi-implicit Euler integration substep (DynaMimic Eq. 4-5)."""
         if self._warp_model is not None and S[0].is_cuda:
-            from .warp_dynamics import warp_substep
-
-            return warp_substep(self._warp_model, S, a, xi, ext_force, ext_moment, tau_res, dt)
+            return self._warp_substep(self._warp_model, S, a, xi, ext_force, ext_moment, tau_res, dt)
         return self._substep_torch(S, a, xi, ext_force, ext_moment, tau_res, dt)
 
     def _substep_torch(
@@ -540,12 +603,15 @@ class RigidBodyDynamics:
         # Compute M and (sum J_b^T lambda_b - h)
         M, rhs = self._compute_dynamics(S, xi, ext_force, ext_moment)
 
-        # PD actuator torque + passive joint damping
+        # PD actuator torque + passive joint damping (with optional kp/kd/damping DR scales)
         dq0 = xi[..., self.xi_slices["joint_offset"]]
+        kp_eff = self.kp * xi[..., self.xi_slices["kp"]] if "kp" in self.xi_slices else self.kp
+        kd_eff = self.kd * xi[..., self.xi_slices["kd"]] if "kd" in self.xi_slices else self.kd
+        damp_eff = self.damping * xi[..., self.xi_slices["damping"]] if "damping" in self.xi_slices else self.damping
         q_target = self.default_q + dq0 + self.alpha * a
-        tau_raw = self.kp * (q_target - q) - self.kd * qd
+        tau_raw = kp_eff * (q_target - q) - kd_eff * qd
         tau_act = torch.clamp(tau_raw, -self.effort_lim, self.effort_lim)
-        tau_pass = -self.damping * qd
+        tau_pass = -damp_eff * qd
 
         # Assemble total RHS: (sum J^T lambda - h) + tau_act + tau_pass + tau_res
         rhs_tot = rhs + tau_res
@@ -553,7 +619,7 @@ class RigidBodyDynamics:
 
         # Implicit damping diagonal B = d_pass + 1(|tau_raw| < tau_max) * k_d
         unsat = (tau_raw.abs() < self.effort_lim).to(q.dtype)
-        B_j = self.damping + unsat * self.kd
+        B_j = damp_eff + unsat * kd_eff
 
         # Form A = M + dt * diag(0_6, B_j) + eps * I
         diag_add = torch.cat(

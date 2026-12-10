@@ -26,7 +26,7 @@ def parse_args() -> TrainCfg:
     d = TrainCfg()
     p = argparse.ArgumentParser(description="Train DynaMimic humanoid motion tracking on ThirdParty/mjlab.")
     p.add_argument("--robot", type=str, default=d.robot, help="robot package under assets/ (default: g1)")
-    p.add_argument("--motion_dir", type=str, default=d.motion_dir, help="directory of .npz or .csv motion clips (defaults to robot's assets/motions dir)")
+    p.add_argument("--motion_dir", type=str, default=d.motion_dir, help="directory of .pkl motion clips (defaults to robot's assets/motions dir)")
     p.add_argument("--log_dir", type=str, default=d.log_dir)
     p.add_argument("--seed", type=int, default=d.seed)
     p.add_argument("--resume", type=str, default=d.resume, help="resume from last.pt (weights + optimizers + stats)")
@@ -46,22 +46,18 @@ def parse_args() -> TrainCfg:
     p.add_argument("--gamma", type=float, default=d.gamma)
     p.add_argument("--lam", type=float, default=d.lam)
     p.add_argument("--action_noise", type=float, default=d.action_noise)
-    p.add_argument("--act_lag", type=str, default=d.act_lag, help="min,max command lag in 5 ms substeps (0,0 = off)")
     p.add_argument("--amp", type=str, default=d.amp, choices=("none", "bf16"))
 
-    # Reward, DR, and resets
+    # Reward and resets
     p.add_argument("--std_scale", type=float, default=d.std_scale)
     p.add_argument("--wrist_kernel", type=float, default=d.wrist_kernel)
     p.add_argument("--wrist_std_mult", type=float, default=d.wrist_std_mult)
-    p.add_argument("--wrist_payload", type=float, default=d.wrist_payload)
-    p.add_argument("--payload_p0", type=float, default=d.payload_p0)
     p.add_argument("--contact_reward", type=float, default=d.contact_reward)
     p.add_argument("--fail_reset", type=float, default=d.fail_reset)
     p.add_argument("--div_k", type=int, default=d.div_k)
     p.add_argument("--div_tau", type=float, default=d.div_tau)
 
-    # World model
-    p.add_argument("--wm_type", type=str, default=d.wm_type, choices=("dynamimic", "supermimic"), help="world model type (default: dynamimic)")
+    # World model (DynaMimic physics-informed)
     p.add_argument("--wm_wrench_weight", type=float, default=d.wm_wrench_weight, help="DynaMimic contact wrench loss weight")
     p.add_argument("--wm_res_weight", type=float, default=d.wm_res_weight, help="DynaMimic residual generalized force regularization weight")
     p.add_argument("--wm_hidden", type=str, default=d.wm_hidden)
@@ -70,8 +66,7 @@ def parse_args() -> TrainCfg:
     p.add_argument("--wm_batches", type=int, default=d.wm_batches)
     p.add_argument("--wm_batch", type=int, default=d.wm_batch)
 
-    # Policy (joint interface; ODE action dynamics by default, or legacy ref_skip)
-    p.add_argument("--action_head", type=str, default=d.action_head, choices=("ode", "ref_skip"))
+    # Policy (joint interface; ODE action dynamics)
     p.add_argument("--ode_delta_bound", type=float, default=d.ode_delta_bound, help="per-step action delta clamp for ODE head (0 = off)")
     p.add_argument("--ode_action_margin", type=float, default=d.ode_action_margin, help="PD torque margin added to per-joint MJCF action limits")
     p.add_argument("--ref_enc", type=str, default=d.ref_enc, choices=("mlp", "xattn"))

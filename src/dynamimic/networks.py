@@ -1,4 +1,4 @@
-"""Semi-implicit WorldModel, joint-interface Policy (ODE action dynamics or ref_skip), and Critic."""
+"""DynaMimic physics-informed world model, ODE action-dynamics Policy, and Critic."""
 
 from __future__ import annotations
 
@@ -8,8 +8,7 @@ import torch.nn.functional as F
 
 from .dynamics import RigidBodyDynamics
 from .mdp import inv_dim, invariant_features
-from .motion import GOAL_Q_OFFSET
-from .rotations import mm3, mv3, so3_exp, so3_log, yaw_mat
+from .rotations import mm3, mv3, so3_log, yaw_mat
 
 # bf16 autocast for MLP matmuls only (state integration, FK, and rewards stay fp32)
 AMP_DTYPE: torch.dtype | None = None
@@ -74,108 +73,6 @@ class RunningNorm(nn.Module):
 
     def std(self) -> torch.Tensor:
         return torch.sqrt(self.var + self.eps**2)
-
-
-class WorldModel(nn.Module):
-    """Structured semi-implicit dynamics model predicting velocity increments + position corrections."""
-
-    # Semi-implicit drift weight for 4 physics substeps: (n + 1) / (2 n) = 5 / 8 = 0.625
-    DRIFT_W = 0.625
-
-    def __init__(
-        self,
-        num_j: int,
-        xi_dim: int,
-        use_prev_action: bool = True,
-        hidden: tuple[int, ...] = (1024, 1024, 1024),
-        dt: float = 0.02,
-    ):
-        super().__init__()
-        self.num_j = num_j
-        self.use_prev_action = use_prev_action
-        self.dt = dt
-        self.in_dim = inv_dim(num_j) + num_j * (2 if use_prev_action else 1) + xi_dim
-        self.out_dim = 3 + 3 + 3 + 3 + num_j + num_j
-        self.net = mlp(self.in_dim, list(hidden), self.out_dim, act=nn.SiLU, layer_norm=True)
-        nn.init.zeros_(self.net[-1].weight)
-        nn.init.zeros_(self.net[-1].bias)
-        self.in_norm = RunningNorm(self.in_dim)
-        self.out_norm = RunningNorm(self.out_dim, eps=1e-4)
-        self.inc_norm = RunningNorm(self.out_dim, eps=1e-4)
-
-    def inputs(self, S, a, a_prev, xi_n) -> torch.Tensor:
-        if self.use_prev_action:
-            return torch.cat((invariant_features(S), a, a_prev, xi_n), -1)
-        return torch.cat((invariant_features(S), a, xi_n), -1)
-
-    def _drift(self, S, v1, w1, qd1):
-        p, R, v, w, q, qd = S
-        H = yaw_mat(R)
-        a, b = self.dt * (1 - self.DRIFT_W), self.dt * self.DRIFT_W
-        return (
-            mv3(H.transpose(-1, -2), a * v + b * v1),
-            mv3(R.transpose(-1, -2), a * w + b * w1),
-            a * qd + b * qd1,
-        )
-
-    @staticmethod
-    def increments(S, S1) -> torch.Tensor:
-        p, R, v, w, q, qd = S
-        p1, R1, v1, w1, q1, qd1 = S1
-        H = yaw_mat(R)
-        Rt = R.transpose(-1, -2)
-        return torch.cat(
-            (
-                mv3(H.transpose(-1, -2), p1 - p),
-                so3_log(mm3(Rt, R1)),
-                mv3(Rt, v1 - v),
-                mv3(Rt, w1 - w),
-                q1 - q,
-                qd1 - qd,
-            ),
-            -1,
-        )
-
-    def targets(self, S, S1) -> torch.Tensor:
-        inc = self.increments(S, S1)
-        J = self.num_j
-        dp, dth, dv, dw, dq, dqd = inc.split((3, 3, 3, 3, J, J), -1)
-        gp, gth, gq = self._drift(S, S1[2], S1[3], S1[5])
-        return torch.cat((dp - gp, dth - gth, dv, dw, dq - gq, dqd), -1)
-
-    def step(self, S, a, a_prev, xi_n, xi=None):
-        y = run_mlp(self.net, self.in_norm(self.inputs(S, a, a_prev, xi_n)))
-        return self.integrate(S, y * self.out_norm.std() + self.out_norm.mean)
-
-    def integrate(self, S, d):
-        p, R, v, w, q, qd = S
-        H = yaw_mat(R)
-        dp, dth, dv, dw, dq, dqd = d.split((3, 3, 3, 3, self.num_j, self.num_j), -1)
-        v1 = v + mv3(R, dv)
-        w1 = w + mv3(R, dw)
-        qd1 = qd + dqd
-        gp, gth, gq = self._drift(S, v1, w1, qd1)
-        p1 = p + mv3(H, dp + gp)
-        R1 = mm3(R, so3_exp(dth + gth))
-        return (p1, R1, v1, w1, q + dq + gq, qd1)
-
-    @staticmethod
-    def state_error(S_hat, S) -> torch.Tensor:
-        p, R, v, w, q, qd = S
-        ph, Rh, vh, wh, qh, qdh = S_hat
-        H = yaw_mat(R)
-        Rt = R.transpose(-1, -2)
-        return torch.cat(
-            (
-                mv3(H.transpose(-1, -2), ph - p),
-                so3_log(mm3(Rt, Rh)),
-                mv3(Rt, vh - v),
-                mv3(Rt, wh - w),
-                qh - q,
-                qdh - qd,
-            ),
-            -1,
-        )
 
 
 class DynaMimicWorldModel(nn.Module):
@@ -273,8 +170,7 @@ class DynaMimicWorldModel(nn.Module):
         S1 = self.dyn.integrate_step(S, a, xi, W_world, tau_res, dt=self.dt)
         return S1, W_world, tau_res
 
-    def step(self, S, a: torch.Tensor, a_prev: torch.Tensor, xi_n: torch.Tensor, xi: torch.Tensor | None = None):
-        assert xi is not None, "DynaMimicWorldModel.step requires raw xi"
+    def step(self, S, a: torch.Tensor, a_prev: torch.Tensor, xi_n: torch.Tensor, xi: torch.Tensor):
         S1, _, _ = self.step_with_forces(S, a, a_prev, xi, xi_n)
         return S1
 
@@ -297,7 +193,25 @@ class DynaMimicWorldModel(nn.Module):
 
     @staticmethod
     def state_error(S_hat, S) -> torch.Tensor:
-        return WorldModel.state_error(S_hat, S)
+        p, R, v, w, q, qd = S
+        ph, Rh, vh, wh, qh, qdh = S_hat
+        H = yaw_mat(R)
+        Rt = R.transpose(-1, -2)
+        return torch.cat(
+            (
+                mv3(H.transpose(-1, -2), ph - p),
+                so3_log(mm3(Rt, Rh)),
+                mv3(Rt, vh - v),
+                mv3(Rt, wh - w),
+                qh - q,
+                qdh - qd,
+            ),
+            -1,
+        )
+
+    @staticmethod
+    def increments(S, S1) -> torch.Tensor:
+        return DynaMimicWorldModel.state_error(S1, S)
 
 
 class _MHA(nn.Module):
@@ -349,13 +263,10 @@ class XAttnEncoder(nn.Module):
 
 
 class Policy(nn.Module):
-    """Deterministic joint-interface tracking policy.
+    """Deterministic joint-interface ODE tracking policy (ODE Policy, Eq. 11 & Appendix B.7):
 
-    action_head == "ode" (ODE Policy, Eq. 11 & Appendix B.7):
         dv = clamp(dec(z, o_{t-H+1:t}), -ode_delta_bound, ode_delta_bound)
         a_t = clamp(a_{t-1} + dv, act_lo, act_hi)
-    action_head == "ref_skip" (baseline):
-        a_t = (q_ref(f+1) - q0) / alpha + dec(z, o_{t-H+1:t})
     """
 
     def __init__(
@@ -363,8 +274,6 @@ class Policy(nn.Module):
         obs_dim: int,
         goal_dim: int,
         act_dim: int,
-        default_q: list[float],
-        action_scale: list[float],
         hist: int = 10,
         z_dim: int = 32,
         enc_hidden: tuple[int, ...] = (2048, 1024, 512, 256),
@@ -373,23 +282,17 @@ class Policy(nn.Module):
         goal_frames: int = 10,
         xattn_dim: int = 128,
         xattn_heads: int = 4,
-        action_head: str = "ode",
         ode_delta_bound: float = 1.62,
         act_lo: torch.Tensor | list[float] | None = None,
         act_hi: torch.Tensor | list[float] | None = None,
     ):
         super().__init__()
-        assert action_head in ("ode", "ref_skip"), f"Unknown action_head: {action_head}"
         self.hist = hist
-        self.action_head = action_head
         self.ode_delta_bound = float(ode_delta_bound)
-        self.register_buffer("ref_q0", torch.tensor(default_q, dtype=torch.float32))
-        self.register_buffer("ref_alpha", torch.tensor(action_scale, dtype=torch.float32))
-        if action_head == "ode":
-            lo = torch.full((act_dim,), -20.0, dtype=torch.float32) if act_lo is None else torch.as_tensor(act_lo, dtype=torch.float32).clone()
-            hi = torch.full((act_dim,), 20.0, dtype=torch.float32) if act_hi is None else torch.as_tensor(act_hi, dtype=torch.float32).clone()
-            self.register_buffer("act_lo", lo)
-            self.register_buffer("act_hi", hi)
+        lo = torch.full((act_dim,), -20.0, dtype=torch.float32) if act_lo is None else torch.as_tensor(act_lo, dtype=torch.float32).clone()
+        hi = torch.full((act_dim,), 20.0, dtype=torch.float32) if act_hi is None else torch.as_tensor(act_hi, dtype=torch.float32).clone()
+        self.register_buffer("act_lo", lo)
+        self.register_buffer("act_hi", hi)
         self.xattn = ref_enc == "xattn"
         if self.xattn:
             z_dim = xattn_dim
@@ -420,16 +323,13 @@ class Policy(nn.Module):
         elif z is None:
             z = self.encode(goal)
         out = run_mlp(self.dec, torch.cat((z, o_n.flatten(-2)), -1))
-        if self.action_head == "ode":
-            if a_prev is None:
-                J = out.shape[-1]
-                # obs layout: [q - default_q - dq0 (J), qd (J), w_b (3), g_b (3), a_prev (J), rel (6)]
-                a_prev = obs_hist[..., -1, 2 * J + 6 : 3 * J + 6]
-            if self.ode_delta_bound > 0:
-                out = torch.clamp(out, -self.ode_delta_bound, self.ode_delta_bound)
-            return torch.maximum(torch.minimum(a_prev + out, self.act_hi), self.act_lo)
-        q_ref = goal[..., GOAL_Q_OFFSET : GOAL_Q_OFFSET + out.shape[-1]]
-        return out + (q_ref - self.ref_q0) / self.ref_alpha
+        if a_prev is None:
+            J = out.shape[-1]
+            # obs layout: [q - default_q - dq0 (J), qd (J), w_b (3), g_b (3), a_prev (J), rel (6)]
+            a_prev = obs_hist[..., -1, 2 * J + 6 : 3 * J + 6]
+        if self.ode_delta_bound > 0:
+            out = torch.clamp(out, -self.ode_delta_bound, self.ode_delta_bound)
+        return torch.maximum(torch.minimum(a_prev + out, self.act_hi), self.act_lo)
 
 
 class Critic(nn.Module):

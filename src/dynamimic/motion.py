@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import glob
 import os
+import pickle
 from typing import Callable
 
 import numpy as np
@@ -16,9 +17,6 @@ from .rotations import mat_to_6d, mm3, mv3, quat_slerp, quat_to_mat, so3_log, ya
 CONTROL_DT = 0.02
 BIN_FRAMES = 50  # 1 s bins for reset sampling
 LAZY_FK_FRAMES = 20_000_000
-
-# Index of q_ref(f+1) inside the goal vector (first future frame: dp 3, rot6d 6, v 3, w 3, then q)
-GOAL_Q_OFFSET = 15
 
 
 class MotionLib:
@@ -131,8 +129,7 @@ class MotionLib:
     @staticmethod
     def from_dir(path: str, robot: RobotSpec, kin: Kinematics, device: str) -> MotionLib:
         files = sorted(glob.glob(os.path.join(path, robot.motion_glob)))
-        if not files:
-            return MotionLib(sorted(glob.glob(os.path.join(path, "*.npz"))), kin, device, load_npz)
+        assert files, f"No motion files matching '{robot.motion_glob}' in {path}"
         return MotionLib(files, kin, device, robot.load_motion)
 
     def set_ref_contact(self, feet: list[int], margin: float = 0.015, vmax: float = 0.5, q: float = 0.05) -> None:
@@ -187,9 +184,34 @@ class _LazyBodies:
         return self.lib.bodies(f)[self.k]
 
 
-def load_npz(path: str) -> MotionArrays:
-    d = np.load(path)
-    return d["body_pos_w"][:, 0], d["body_quat_w"][:, 0], d["joint_pos"], float(d["fps"].reshape(-1)[0])
+def load_pkl(path: str, joint_names: tuple[str, ...] | list[str] | None = None) -> MotionArrays:
+    """Load a retargeted motion dict from ``.pkl``.
+
+    Expected keys: ``fps``, ``root_pos`` (T, 3), ``root_rot`` (T, 4), ``dof_pos`` (T, J),
+    and optional ``joint_names`` / ``quaternion_order`` (``"wxyz"`` or ``"xyzw"``).
+    """
+    with open(path, "rb") as f:
+        d = pickle.load(f)
+    p = np.asarray(d["root_pos"], dtype=np.float32)
+    q = np.asarray(d["root_rot"], dtype=np.float32)
+    if str(d.get("quaternion_order", "wxyz")).lower() == "xyzw":
+        q = np.concatenate((q[:, 3:4], q[:, :3]), axis=-1)
+    j = np.asarray(d["dof_pos"], dtype=np.float32)
+    src_names = d.get("joint_names")
+    if joint_names is not None and src_names is not None:
+        src_list = list(src_names)
+        tgt_list = list(joint_names)
+        if src_list != tgt_list:
+            idx = [src_list.index(n) for n in tgt_list]
+            j = j[:, idx]
+    fps = float(np.asarray(d["fps"]).reshape(-1)[0])
+    return p, q, j, fps
+
+
+def make_pkl_loader(joint_names: tuple[str, ...] | list[str]) -> Callable[[str], MotionArrays]:
+    """Return a ``load_motion`` callable that reads ``.pkl`` files in ``joint_names`` order."""
+    names = tuple(joint_names)
+    return lambda path: load_pkl(path, names)
 
 
 def _gradient(x: torch.Tensor, dt: float) -> torch.Tensor:

@@ -1,14 +1,13 @@
 """DynaMimic training & evaluation runner.
 
 Physics-informed differentiable world model (contact wrench prediction + Lagrangian
-forward dynamics), ODE Policy action-dynamics head (or legacy ref_skip), 32-step SHAC
-BPTT + SIL + EMA, MuonAdam + FlatAdam, value-gradient consistency (v_gcons), and full
-CUDA graphs.
+forward dynamics), ODE Policy action-dynamics head, 32-step SHAC BPTT + SIL + EMA,
+MuonAdam + FlatAdam, value-gradient consistency (v_gcons), and full CUDA graphs.
 """
 
 from __future__ import annotations
 
-import dataclasses
+import gc
 import json
 import math
 import os
@@ -30,7 +29,7 @@ from .kinematics import Kinematics
 from .mdp import MAX_STEP_REWARD, MDP, RewardCfg, flatten_state, inv_dim, obs_dim, unflatten_state
 from .mirror import Mirror
 from .motion import CONTROL_DT, MotionLib
-from .networks import Critic, DynaMimicWorldModel, Policy, WorldModel
+from .networks import Critic, DynaMimicWorldModel, Policy
 from .objective import actor_objective
 from .optim import FlatAdam, MuonAdam
 from .robot import RobotSpec, get_robot
@@ -61,22 +60,18 @@ class TrainCfg:
     gamma: float = 0.99
     lam: float = 0.95
     action_noise: float = 0.0
-    act_lag: str = "1,4"
     amp: str = "bf16"
 
-    # Reward, DR, and resets
+    # Reward and resets
     std_scale: float = 0.35
     wrist_kernel: float = 0.5
     wrist_std_mult: float = 0.5
-    wrist_payload: float = 2.0
-    payload_p0: float = 0.25
     contact_reward: float = 0.25
     fail_reset: float = 0.3
     div_k: int = 24
     div_tau: float = 0.0
 
-    # World model
-    wm_type: str = "dynamimic"  # "dynamimic" (physics-informed) or "supermimic" (implicit residual)
+    # World model (DynaMimic physics-informed)
     wm_wrench_weight: float = 1.0  # weight on L_wrench (DynaMimic Eq. 6-7)
     wm_res_weight: float = 1e-3  # weight on L_res (DynaMimic Eq. 6)
     wm_hidden: str = "1024,1024,1024"
@@ -85,8 +80,7 @@ class TrainCfg:
     wm_batches: int = 5
     wm_batch: int = 2048
 
-    # Policy (joint interface; ODE action dynamics by default, or legacy ref_skip)
-    action_head: str = "ode"
+    # Policy (joint interface; ODE action dynamics)
     ode_delta_bound: float = 1.62
     ode_action_margin: float = 4.0
     ref_enc: str = "mlp"
@@ -129,8 +123,6 @@ class TrainCfg:
 
     def __post_init__(self) -> None:
         assert not (self.resume and self.init), "Specify at most one of resume or init"
-        assert self.wm_type in ("dynamimic", "supermimic"), f"Unknown wm_type: {self.wm_type}"
-        assert self.action_head in ("ode", "ref_skip"), f"Unknown action_head: {self.action_head}"
         assert self.ode_delta_bound >= 0, "ode_delta_bound must be >= 0"
         assert self.ode_action_margin >= 0, "ode_action_margin must be >= 0"
         assert 0.0 <= self.lr_stable_frac < 1.0, "lr_stable_frac must be in [0, 1)"
@@ -164,19 +156,21 @@ def _ode_action_bounds(kin: Kinematics, robot: RobotSpec, margin: float, device:
     return act_lo, act_hi
 
 
+def _strip_legacy_pi_keys(sd: dict) -> dict:
+    return {k: v for k, v in sd.items() if k not in ("ref_q0", "ref_alpha", "module.ref_q0", "module.ref_alpha")}
+
+
 def build_policy_from_ckpt(ck: dict, robot: RobotSpec, device: str) -> tuple[Policy, int, int]:
-    """Rebuild and load a joint-interface Policy (ODE or legacy ref_skip) from a checkpoint dict."""
+    """Rebuild and load a joint-interface ODE Policy from a checkpoint dict."""
     a = ck["args"]
+    assert a.get("action_head", "ode") == "ode", f"Unsupported legacy action_head: {a.get('action_head')}"
     K, Hh = a["goal_frames"], a["hist"]
     J = robot.num_joints
     networks.AMP_DTYPE = torch.bfloat16 if a.get("amp", "none") == "bf16" else None
-    action_head = a.get("action_head", "ref_skip")
     pi = Policy(
         obs_dim(J),
         K * (15 + 2 * J),
         J,
-        default_q=robot.default_joint_pos_list(),
-        action_scale=robot.action_scale_list(),
         hist=Hh,
         enc_hidden=_widths(a.get("enc_hidden", "2048,1024,512,256")),
         dec_hidden=_widths(a.get("dec_hidden", "2048,1024,512,256")),
@@ -184,10 +178,9 @@ def build_policy_from_ckpt(ck: dict, robot: RobotSpec, device: str) -> tuple[Pol
         goal_frames=K,
         xattn_dim=a.get("xattn_dim", 128),
         xattn_heads=a.get("xattn_heads", 4),
-        action_head=action_head,
         ode_delta_bound=a.get("ode_delta_bound", 1.62),
     ).to(device)
-    pi.load_state_dict(ck["pi"])
+    pi.load_state_dict(_strip_legacy_pi_keys(ck["pi"]))
     pi.eval()
     return pi, K, Hh
 
@@ -197,25 +190,29 @@ class Graphed:
 
     def __init__(self, fn, ready, warmup: int = 3, pool=None):
         self.fn, self.ready, self.warmup, self.pool = fn, ready, warmup, pool
-        self.calls, self.graph, self.out = 0, None, None
+        self.calls, self.graph, self.out, self.stream = 0, None, None, None
 
     def __call__(self):
         if self.graph is None and not self.ready():
-            return self.fn()
+            out = self.fn()
+            torch.cuda.empty_cache()
+            return out
         self.calls += 1
+        if self.stream is None:
+            self.stream = torch.cuda.Stream()
         if self.calls <= self.warmup:
-            side = torch.cuda.Stream()
-            side.wait_stream(torch.cuda.current_stream())
-            with torch.cuda.stream(side):
+            self.stream.wait_stream(torch.cuda.current_stream())
+            with torch.cuda.stream(self.stream):
                 out = self.fn()
-            torch.cuda.current_stream().wait_stream(side)
+            torch.cuda.current_stream().wait_stream(self.stream)
             return out
         if self.graph is None:
             torch.cuda.synchronize()
+            gc.collect()
             torch.cuda.empty_cache()
             t0 = time.time()
             self.graph = torch.cuda.CUDAGraph()
-            with torch.cuda.graph(self.graph, pool=self.pool, stream=torch.cuda.Stream()):
+            with torch.cuda.graph(self.graph, pool=self.pool, stream=self.stream):
                 self.out = self.fn()
             torch.cuda.synchronize()
             print(
@@ -246,15 +243,9 @@ class DynaMimicRunner:
             json.dump(asdict(cfg), fp, indent=2)
 
         self.K, self.Hh, self.HZ = cfg.goal_frames, cfg.hist, cfg.horizon
-        self.act_lag = _widths(cfg.act_lag)
-
         robot = get_robot(cfg.robot)
-        if cfg.wrist_payload > 0:
-            robot = dataclasses.replace(
-                robot,
-                dr=dataclasses.replace(robot.dr, wrist_payload=cfg.wrist_payload, payload_p0=cfg.payload_p0),
-            )
         self.robot = robot
+        self.act_lag = robot.dr.act_lag
         self.J = robot.num_joints
         self.kin = Kinematics(robot, device)
         self.motion = MotionLib.from_dir(cfg.motion_dir or robot.motion_dir, robot, self.kin, device)
@@ -275,23 +266,20 @@ class DynaMimicRunner:
                 w_wrist=cfg.wrist_kernel,
                 wrist_std=_rc.body_pos_std * _s * cfg.wrist_std_mult,
             ),
+            wrist_bodies=robot.wrist_bodies,
         )
-        foot_names = ("left_ankle_roll_link", "right_ankle_roll_link")
-        feet = [robot.tracked_bodies.index(b) for b in foot_names] if all(b in robot.tracked_bodies for b in foot_names) else []
+        feet = [robot.tracked_bodies.index(b) for b in robot.foot_bodies] if robot.foot_bodies and all(b in robot.tracked_bodies for b in robot.foot_bodies) else []
         self.mdp.feet = feet
-        assert cfg.contact_reward == 0 or feet, "contact_reward requires left/right_ankle_roll_link in tracked_bodies"
+        assert cfg.contact_reward == 0 or feet, f"contact_reward requires robot.foot_bodies ({robot.foot_bodies}) in tracked_bodies"
         if feet:
             self.motion.set_ref_contact(feet)
 
         goal_dim = self.motion.goal_dim(self.K)
         critic_in = inv_dim(self.J) + self.mdp.critic_extra + goal_dim
 
-        self.is_dynamimic = cfg.wm_type == "dynamimic"
-        support_bodies: list[str] | None = None
-        if self.is_dynamimic:
-            support_bodies, _ = discover_support_bodies(
-                mujoco.MjModel.from_xml_path(robot.mjcf_path), self.kin.body_names
-            )
+        support_bodies, _ = discover_support_bodies(
+            mujoco.MjModel.from_xml_path(robot.mjcf_path), self.kin.movable_body_names
+        )
 
         self.env = TrackingSim(
             make_sim(robot),
@@ -309,29 +297,26 @@ class DynaMimicRunner:
         )
         self.env.set_act_lag(*self.act_lag)
 
-        if self.is_dynamimic:
-            self.dyn: RigidBodyDynamics | None = RigidBodyDynamics(
-                robot, self.env.sim.mj_model, device, self.layout.slices, support_bodies=support_bodies
-            )
-            self.wm: nn.Module = DynaMimicWorldModel(
-                self.dyn,
-                self.layout.dim,
-                use_prev_action=self.act_lag[1] > 0,
-                hidden=_widths(cfg.wm_hidden),
-                dt=CONTROL_DT,
-            ).to(device)
-        else:
-            self.dyn = None
-            self.wm = WorldModel(
-                self.J, self.layout.dim, use_prev_action=self.act_lag[1] > 0, hidden=_widths(cfg.wm_hidden), dt=CONTROL_DT
-            ).to(device)
-        act_lo, act_hi = _ode_action_bounds(self.kin, robot, cfg.ode_action_margin, device) if cfg.action_head == "ode" else (None, None)
+        self.dyn = RigidBodyDynamics(
+            robot,
+            self.env.sim.mj_model,
+            device,
+            self.layout.slices,
+            support_bodies=support_bodies,
+            link_bodies=self.layout.link_bodies,
+        )
+        self.wm = DynaMimicWorldModel(
+            self.dyn,
+            self.layout.dim,
+            use_prev_action=self.act_lag[1] > 0,
+            hidden=_widths(cfg.wm_hidden),
+            dt=CONTROL_DT,
+        ).to(device)
+        act_lo, act_hi = _ode_action_bounds(self.kin, robot, cfg.ode_action_margin, device)
         self.pi = Policy(
             self.mdp.obs_dim,
             goal_dim,
             self.J,
-            default_q=robot.default_joint_pos_list(),
-            action_scale=robot.action_scale_list(),
             hist=self.Hh,
             enc_hidden=_widths(cfg.enc_hidden),
             dec_hidden=_widths(cfg.dec_hidden),
@@ -339,7 +324,6 @@ class DynaMimicRunner:
             goal_frames=self.K,
             xattn_dim=cfg.xattn_dim,
             xattn_heads=cfg.xattn_heads,
-            action_head=cfg.action_head,
             ode_delta_bound=cfg.ode_delta_bound,
             act_lo=act_lo,
             act_hi=act_hi,
@@ -382,14 +366,14 @@ class DynaMimicRunner:
             ck = torch.load(cfg.resume, map_location=device, weights_only=False)
             assert "opt_pi" in ck, f"resume {cfg.resume}: missing optimizer state (use last.pt)"
             self.wm.load_state_dict(ck["wm"])
-            self.pi.load_state_dict(ck.get("pi_live", ck["pi"]))
+            self.pi.load_state_dict(_strip_legacy_pi_keys(ck.get("pi_live", ck["pi"])))
             self.critic.load_state_dict(ck["critic"])
             self.opt_wm.load_state_dict(ck["opt_wm"])
             self.opt_pi.load_state_dict(ck["opt_pi"])
             self.opt_v.load_state_dict(ck["opt_v"])
             self.start_it, self.wall_offset, self.sim_steps = ck["iteration"], ck["wall_time"], ck["sim_steps"]
             if self.pi_avg is not None and ck.get("pi_avg") is not None:
-                self.pi_avg.load_state_dict(ck["pi_avg"])
+                self.pi_avg.load_state_dict(_strip_legacy_pi_keys(ck["pi_avg"]))
             ctrl = ck.get("ctrl")
             if ctrl is not None:
                 self.decay_at = ctrl.get("decay_at")
@@ -398,33 +382,37 @@ class DynaMimicRunner:
         elif cfg.init:
             ck = torch.load(cfg.init, map_location=device, weights_only=False)
             self.wm.load_state_dict(ck["wm"])
-            self.pi.load_state_dict(ck.get("pi_live", ck["pi"]))
+            self.pi.load_state_dict(_strip_legacy_pi_keys(ck.get("pi_live", ck["pi"])))
             self.critic.load_state_dict(ck["critic"])
             if self.pi_avg is not None:
-                self.pi_avg.module.load_state_dict(ck["pi"])
+                self.pi_avg.module.load_state_dict(_strip_legacy_pi_keys(ck["pi"]))
                 self.pi_avg.n_averaged.fill_(1)
             print(f"init: loaded weights from {cfg.init} (it {ck['iteration']})", flush=True)
             del ck
 
-        self.mirror = Mirror(robot, self.layout.slices, device, support_names=support_bodies) if cfg.wm_mirror > 0 else None
+        self._pi_avg_n: int = int(self.pi_avg.n_averaged) if self.pi_avg is not None else 0
 
-        # Compile hot MDP / rollout kernels
+        self.mirror = (
+            Mirror(
+                robot,
+                self.layout.slices,
+                device,
+                support_names=support_bodies,
+                link_bodies=self.layout.link_bodies,
+            )
+            if cfg.wm_mirror > 0
+            else None
+        )
+
+        # Compile hot MDP / rollout kernels (Warp dynamics ops are registered via torch.library.custom_op)
         self.mdp.reward = torch.compile(self.mdp.reward)
         self.mdp.termination = torch.compile(self.mdp.termination)
         self.mdp.obs = torch.compile(self.mdp.obs)
         self.motion.goal = torch.compile(self.motion.goal)
-
-        if self.is_dynamimic:
-            # RigidBodyDynamics & support_kinematics run in fused Warp CUDA kernels (no torch.compile needed);
-            # CUDA Graph capture eliminates Python overhead cleanly.
-            self.wm_rollout = self._wm_rollout
-            self.imag_step = self._imag_step
-            self.wm_norm_data_c = self._wm_norm_data
-        else:
-            self.wm_rollout = torch.compile(self._wm_rollout)
-            self.imag_step = torch.compile(self._imag_step)
-            self.wm_norm_data_c = torch.compile(self._wm_norm_data)
-        self.wm_err = torch.compile(self._wm_err_dynamimic if self.is_dynamimic else self._wm_err)
+        self.wm_rollout = torch.compile(self._wm_rollout)
+        self.imag_step = torch.compile(self._imag_step)
+        self.wm_norm_data_c = torch.compile(self._wm_norm_data)
+        self.wm_err = torch.compile(self._wm_err)
         self.reward_term = torch.compile(self._reward_term)
         self.critic_input_c = torch.compile(self._critic_input)
         self.gae_targets_c = torch.compile(self._gae_targets)
@@ -437,7 +425,7 @@ class DynaMimicRunner:
 
         self.buffer = ReplayBuffer(
             cfg.buffer_steps, cfg.num_envs, device, self.J, self.layout.dim,
-            num_support=len(support_bodies) if support_bodies else 0,
+            num_support=len(support_bodies),
         )
         self.obs_hist = torch.zeros(cfg.num_envs, self.Hh, self.mdp.obs_dim, device=device)
         self._cg: dict = {"calls": 0}
@@ -445,26 +433,15 @@ class DynaMimicRunner:
     # ---------------- Compiled sub-kernels ----------------
     def _wm_rollout(self, s, a, a_prev, xi):
         S = unflatten_state(s[:, 0])
-        preds = []
-        if self.is_dynamimic:
-            ws, taus = [], []
-            for j in range(self.cfg.wm_window):
-                xj = xi[:, j]
-                S, Wj, tj = self.wm.step_with_forces(S, a[:, j], a_prev[:, j], xj, self.layout.normalize(xj))
-                preds.append(S), ws.append(Wj), taus.append(tj)
-            S_seq = tuple(torch.stack([P[i] for P in preds], 1) for i in range(6))
-            return S_seq, torch.stack(ws, 1), torch.stack(taus, 1)
+        preds, ws, taus = [], [], []
         for j in range(self.cfg.wm_window):
-            S = self.wm.step(S, a[:, j], a_prev[:, j], self.layout.normalize(xi[:, j]))
-            preds.append(S)
-        return tuple(torch.stack([P[i] for P in preds], 1) for i in range(6))
+            xj = xi[:, j]
+            S, Wj, tj = self.wm.step_with_forces(S, a[:, j], a_prev[:, j], xj, self.layout.normalize(xj))
+            preds.append(S), ws.append(Wj), taus.append(tj)
+        S_seq = tuple(torch.stack([P[i] for P in preds], 1) for i in range(6))
+        return S_seq, torch.stack(ws, 1), torch.stack(taus, 1)
 
-    def _wm_err(self, S_hat, s1, mask):
-        std = torch.maximum(self.wm.inc_norm.std(), self.err_floor)
-        e = ((self.wm.state_error(S_hat, unflatten_state(s1)) / std) ** 2).mean(-1)
-        return (e * mask).sum() / s1.shape[0], e[:, -1]
-
-    def _wm_err_dynamimic(self, S_hat, W_hat, tau_res, s1, w_star, mask):
+    def _wm_err(self, S_hat, W_hat, tau_res, s1, w_star, mask):
         std = torch.maximum(self.wm.inc_norm.std(), self.err_floor)
         e_state = ((self.wm.state_error(S_hat, unflatten_state(s1)) / std) ** 2).mean(-1)
         denom = mask.sum().clamp(min=1)
@@ -513,10 +490,8 @@ class DynaMimicRunner:
 
     def _wm_norm_data(self, S0, S1, a, a_prev, xi):
         wm_in = self.wm.inputs(S0, a, a_prev, self.layout.normalize(xi))
-        wm_inc = WorldModel.increments(S0, S1)
-        if self.is_dynamimic:
-            return wm_in, wm_inc
-        return wm_in, self.wm.targets(S0, S1), wm_inc
+        wm_inc = DynaMimicWorldModel.increments(S0, S1)
+        return wm_in, wm_inc
 
     def _critic_input(self, S, f, xi_n, g):
         return torch.cat((self.mdp.critic_features(S, f, xi_n), g), -1)
@@ -548,9 +523,10 @@ class DynaMimicRunner:
     def _mirror_windows(self, w: dict, n: int) -> dict:
         out = dict(w)
         ms = lambda x: flatten_state(self.mirror.state(unflatten_state(x)))  # noqa: E731
-        pairs = [("s", ms), ("s1", ms), ("a", self.mirror.joints), ("a_prev", self.mirror.joints), ("xi", self.mirror.xi)]
-        if "w" in w:
-            pairs.append(("w", self.mirror.wrenches))
+        pairs = [
+            ("s", ms), ("s1", ms), ("a", self.mirror.joints), ("a_prev", self.mirror.joints),
+            ("xi", self.mirror.xi), ("w", self.mirror.wrenches),
+        ]
         for k, fn in pairs:
             out[k] = torch.cat((fn(w[k][:n]), w[k][n:]))
         return out
@@ -561,15 +537,11 @@ class DynaMimicRunner:
         w = self.buffer.sample_windows(cfg.wm_batch, cfg.wm_window)
         if self.mirror is not None:
             w = self._mirror_windows(w, int(cfg.wm_batch * cfg.wm_mirror))
-        if self.is_dynamimic:
-            S_hat, W_hat, tau_res = self.wm_rollout(w["s"], w["a"], w["a_prev"], w["xi"])
-            loss, e_last, l_state, l_wrench, l_res = self.wm_err(S_hat, W_hat, tau_res, w["s1"], w["w"], w["mask"])
-            self.wm_diag[0].copy_(l_state)
-            self.wm_diag[1].copy_(l_wrench)
-            self.wm_diag[2].copy_(l_res)
-        else:
-            S_hat = self.wm_rollout(w["s"], w["a"], w["a_prev"], w["xi"])
-            loss, e_last = self.wm_err(S_hat, w["s1"], w["mask"])
+        S_hat, W_hat, tau_res = self.wm_rollout(w["s"], w["a"], w["a_prev"], w["xi"])
+        loss, e_last, l_state, l_wrench, l_res = self.wm_err(S_hat, W_hat, tau_res, w["s1"], w["w"], w["mask"])
+        self.wm_diag[0].copy_(l_state)
+        self.wm_diag[1].copy_(l_wrench)
+        self.wm_diag[2].copy_(l_res)
         self.opt_wm.zero_grad(set_to_none=True)
         loss.backward()
         gn = nn.utils.clip_grad_norm_(self.wm.parameters(), 1.0)
@@ -585,8 +557,7 @@ class DynaMimicRunner:
         else:
             self.opt_wm.step()
         m = w["mask"][:, -1]
-        wm_l_out = loss.detach() if self.is_dynamimic else loss.detach() / cfg.wm_window
-        return wm_l_out, (e_last.detach() * m).sum() / m.sum().clamp(min=1)
+        return loss.detach(), (e_last.detach() * m).sum() / m.sum().clamp(min=1)
 
     # ---------------- Value-Gradient Consistency ----------------
     @staticmethod
@@ -745,7 +716,7 @@ class DynaMimicRunner:
             nn.utils.clip_grad_value_(self.pi.parameters(), cfg.pi_clip_value)
         self._gated_step(gn)
         if self.pi_avg is not None:
-            if int(self.pi_avg.n_averaged) > 0:
+            if self._pi_avg_n > 0:
                 self._ema_update()
             else:
                 self.pi_avg.update_parameters(self.pi)
@@ -825,15 +796,9 @@ class DynaMimicRunner:
         out = env.step_core(a)
         self.buffer.add_device(out)
         S0, S1 = unflatten_state(out["s"]), unflatten_state(out["s1"])
-        if self.is_dynamimic:
-            wm_in, wm_inc = self.wm_norm_data_c(S0, S1, out["a"], out["a_prev"], out["xi"])
-            self.wm.in_norm.update(wm_in)
-            self.wm.inc_norm.update(wm_inc)
-        else:
-            wm_in, wm_out, wm_inc = self.wm_norm_data_c(S0, S1, out["a"], out["a_prev"], out["xi"])
-            self.wm.in_norm.update(wm_in)
-            self.wm.out_norm.update(wm_out)
-            self.wm.inc_norm.update(wm_inc)
+        wm_in, wm_inc = self.wm_norm_data_c(S0, S1, out["a"], out["a_prev"], out["xi"])
+        self.wm.in_norm.update(wm_in)
+        self.wm.inc_norm.update(wm_inc)
         oh.copy_(oh_new)
         cg["f"].copy_(env.f), cg["ep_step"].copy_(env.ep_step), cg["a_prev"].copy_(env.a_prev)
         env.f, env.ep_step, env.a_prev = cg["f"], cg["ep_step"], cg["a_prev"]
@@ -912,7 +877,7 @@ class DynaMimicRunner:
         wm_update_g = Graphed(self.wm_update, lambda: True, pool=graph_pool)
         policy_update_g = Graphed(
             self.policy_update,
-            lambda: int(self.pi_avg.n_averaged if self.pi_avg is not None else 1) > 0,
+            lambda: self.pi_avg is None or self._pi_avg_n > 0,
             pool=graph_pool,
         )
 
@@ -955,10 +920,9 @@ class DynaMimicRunner:
                 l_wm, e8 = wm_update_g()
             agg["wm"].append(l_wm), agg["wm8"].append(e8)
 
-            n_avg0 = int(self.pi_avg.n_averaged) if self.pi_avg is not None else 0
             pl, vl, ir, gn, surv = policy_update_g()
-            if self.pi_avg is not None and int(self.pi_avg.n_averaged) == n_avg0:
-                self.pi_avg.n_averaged += 1
+            if self.pi_avg is not None:
+                self._pi_avg_n += 1
             agg["pi"].append(pl), agg["v"].append(vl), agg["ir"].append(ir), agg["gn"].append(gn), agg["surv"].append(surv)
 
             if (it + 1) % cfg.log_every == 0:
@@ -985,8 +949,8 @@ class DynaMimicRunner:
 
                 print(
                     f"it {it + 1} | {wall_h:.3f} h | wm {row[3]:.4f} e8 {row[4]:.4f}"
-                    + (f" (st {self.wm_diag[0]:.4f} wr {self.wm_diag[1]:.4f} res {self.wm_diag[2]:.4f})" if self.is_dynamimic else "")
-                    + f" | pi {row[5]:.3f} v {row[6]:.4f} "
+                    f" (st {self.wm_diag[0]:.4f} wr {self.wm_diag[1]:.4f} res {self.wm_diag[2]:.4f})"
+                    f" | pi {row[5]:.3f} v {row[6]:.4f} "
                     f"imag_r {row[7]:.3f} surv {row[9]:.3f} | sim_r {row[10]:.3f} ep_len {row[11]:.1f} ep_ret {row[12]:.3f} "
                     f"term {term_frac:.2f} | {ips:.2f} it/s"
                     + (f" | G>V {self.sil_diag[0]:.2f} sil {self.sil_diag[1]:.4f}" if cfg.sil > 0 else "")
@@ -1012,6 +976,8 @@ class DynaMimicRunner:
                 ckpt_wait()
                 ckpt_pending.append(ckpt_pool.submit(_save_atomic, small, os.path.join(cfg.log_dir, f"ckpt_{it + 1:06d}.pt")))
             elif final_ck:
+                if self.pi_avg is not None:
+                    self.pi_avg.n_averaged.fill_(self._pi_avg_n)
                 ck = {
                     "wm": self.wm.state_dict(),
                     "pi": self.pi_avg.module.state_dict() if self.pi_avg is not None else self.pi.state_dict(),
@@ -1115,7 +1081,6 @@ class DynaMimicRunner:
         act_acc = (acc_sum / acc_cnt.clamp(min=1.0)).item()
         act_rate = (rate_sum / rate_cnt.clamp(min=1.0)).item()
         return {
-            "action_head": pi.action_head,
             "iteration": int(ck.get("iteration", -1)),
             "norm_return": norm.mean().item(),
             "norm_return_framew": (ret.sum() / ((clip_len - 1).sum() * MAX_STEP_REWARD)).item(),
